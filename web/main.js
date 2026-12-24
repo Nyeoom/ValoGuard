@@ -1,6 +1,13 @@
-const DEFAULT_SETTINGS = { auto_requeue: false, auto_lock_agent: true };
-const SETTING_KEYS = ["auto_requeue", "auto_lock_agent"];
-const TOGGLE_IDS = { auto_requeue: "toggle-requeue", auto_lock_agent: "toggle-agent" };
+const DEFAULT_SETTINGS = {
+  auto_requeue: false,
+  auto_lock_agent: true,
+  preferred_agent_id: null,
+};
+const BOOL_SETTING_KEYS = ["auto_requeue", "auto_lock_agent"];
+const TOGGLE_IDS = {
+  auto_requeue: "toggle-requeue",
+  auto_lock_agent: "toggle-agent",
+};
 
 let startTime = null;
 let actionCount = 0;
@@ -10,6 +17,8 @@ let botRunning = false;
 let botActivity = null;
 
 let settings = { ...DEFAULT_SETTINGS };
+let availableAgents = [];
+let agentNameById = {};
 let settingsOpen = false;
 let savingSettings = false;
 let bridgeReady = false;
@@ -38,11 +47,25 @@ async function callApi(method, ...args) {
   return await bridge[method](...args);
 }
 
+function getSelectedAgentName() {
+  if (!settings.preferred_agent_id) return null;
+  const key = String(settings.preferred_agent_id).toLowerCase();
+  return agentNameById[key] || null;
+}
+
 // ── Bot status / activity line ───────────────────────────────────────────────
 function settingsSummary() {
   const requeue = settings.auto_requeue ? "ON" : "OFF";
-  const lock = settings.auto_lock_agent ? "ON" : "OFF";
-  return `AUTO-REQUEUE ${requeue} · RANDOM AGENT LOCK ${lock}`;
+  if (!settings.auto_lock_agent) {
+    return `AUTO-REQUEUE ${requeue} · AGENT LOCK OFF`;
+  }
+  const agentName = getSelectedAgentName();
+  const target = agentName
+    ? agentName.toUpperCase()
+    : settings.preferred_agent_id
+      ? "CUSTOM"
+      : "RANDOM";
+  return `AUTO-REQUEUE ${requeue} · AGENT LOCK: ${target}`;
 }
 
 function renderActivity() {
@@ -145,8 +168,14 @@ function update_status(running) {
 function normalizeSettings(raw) {
   const next = { ...DEFAULT_SETTINGS };
   if (raw && typeof raw === "object") {
-    for (const key of SETTING_KEYS) {
+    for (const key of BOOL_SETTING_KEYS) {
       if (typeof raw[key] === "boolean") next[key] = raw[key];
+    }
+    if (typeof raw.preferred_agent_id === "string") {
+      const cleaned = raw.preferred_agent_id.trim().toLowerCase();
+      next.preferred_agent_id = cleaned || null;
+    } else if (raw.preferred_agent_id === null) {
+      next.preferred_agent_id = null;
     }
   }
   return next;
@@ -162,13 +191,66 @@ function setSettingsStatus(text, tone) {
   else el.style.color = "rgba(255,255,255,0.35)";
 }
 
+function populateAgentSelect() {
+  const select = document.getElementById("select-agent");
+  if (!select) return;
+
+  select.innerHTML = "";
+  const randomOpt = document.createElement("option");
+  randomOpt.value = "";
+  randomOpt.textContent = "Random (Any Owned)";
+  select.appendChild(randomOpt);
+
+  for (const agent of availableAgents) {
+    const opt = document.createElement("option");
+    opt.value = agent.id;
+    opt.textContent = agent.name;
+    select.appendChild(opt);
+  }
+
+  // Keep a saved custom/new agent UUID visible even if not in the built-in list.
+  if (
+    settings.preferred_agent_id &&
+    !agentNameById[settings.preferred_agent_id]
+  ) {
+    const customOpt = document.createElement("option");
+    customOpt.value = settings.preferred_agent_id;
+    customOpt.textContent = `Agent ${settings.preferred_agent_id.slice(0, 8)}`;
+    select.appendChild(customOpt);
+  }
+
+  select.value = settings.preferred_agent_id || "";
+}
+
 function renderSettings() {
-  for (const key of SETTING_KEYS) {
+  for (const key of BOOL_SETTING_KEYS) {
     const el = document.getElementById(TOGGLE_IDS[key]);
     if (!el) continue;
     el.setAttribute("aria-checked", settings[key] ? "true" : "false");
     el.disabled = savingSettings;
   }
+
+  const select = document.getElementById("select-agent");
+  if (select) {
+    const desired = settings.preferred_agent_id || "";
+    if (desired && !Array.from(select.options).some((o) => o.value === desired)) {
+      populateAgentSelect();
+    } else {
+      select.value = desired;
+    }
+    select.disabled = savingSettings || !settings.auto_lock_agent;
+  }
+
+  const desc = document.getElementById("agent-lock-desc");
+  if (desc) {
+    const agentName = getSelectedAgentName();
+    if (agentName) {
+      desc.textContent = `Lock ${agentName} first, or a random owned agent if unavailable.`;
+    } else {
+      desc.textContent = "Lock a random owned agent during agent select.";
+    }
+  }
+
   renderActivity();
 }
 
@@ -213,12 +295,11 @@ function toggleSettings() {
   else openSettings();
 }
 
-async function toggleSetting(key) {
+async function saveSettingUpdate(key, nextValue) {
   if (!Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key)) return;
   if (savingSettings) return;
 
   const previous = settings[key];
-  const nextValue = !previous;
   settings = { ...settings, [key]: nextValue };
   savingSettings = true;
   renderSettings();
@@ -244,6 +325,35 @@ async function toggleSetting(key) {
     setSettingsStatus("Not saved - " + message, "error");
   }
   renderSettings();
+}
+
+async function toggleSetting(key) {
+  if (!BOOL_SETTING_KEYS.includes(key)) return;
+  await saveSettingUpdate(key, !settings[key]);
+}
+
+async function selectPreferredAgent(value) {
+  const normalized = value ? String(value).trim().toLowerCase() : null;
+  await saveSettingUpdate("preferred_agent_id", normalized);
+}
+
+async function loadAgents() {
+  try {
+    const response = await callApi("get_agents");
+    if (response && response.ok && Array.isArray(response.agents)) {
+      availableAgents = response.agents
+        .filter((a) => a && typeof a.id === "string" && typeof a.name === "string")
+        .map((a) => ({ id: a.id.toLowerCase(), name: a.name }));
+      agentNameById = {};
+      for (const agent of availableAgents) {
+        agentNameById[agent.id] = agent.name;
+      }
+      populateAgentSelect();
+      renderSettings();
+    }
+  } catch (err) {
+    // Fallback to Random-only option if agent catalog cannot be loaded.
+  }
 }
 
 async function loadSettings() {
@@ -277,6 +387,7 @@ function initUi() {
 function attachBridge() {
   if (bridgeReady || !getBridge()) return false;
   bridgeReady = true;
+  loadAgents();
   loadSettings();
   return true;
 }

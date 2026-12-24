@@ -1320,6 +1320,91 @@ class AgentLockTests(BotHarness):
             self.activity_count(res.window, ("AGENT SELECT", "LOCKED RAZE")), 1
         )
 
+
+    def test_auto_lock_prefers_selected_specific_agent(self):
+        res = self.spawn(
+            owned_agents=[AGENT_CHAMBER, AGENT_RAZE, AGENT_HUSH],
+            preferred_agent_id=HUSH,
+        )
+        client, bot = res.client, res.bot
+        client.presence = pregame_presence()
+        client.pregame = pregame_info()
+        bot._poll_state(self.clock.now)
+
+        self.assertEqual(
+            client.calls_named("select_agent"), [("select_agent", MATCH_ID, HUSH)]
+        )
+        self.assertEqual(
+            client.calls_named("lock_agent"), [("lock_agent", MATCH_ID, HUSH)]
+        )
+        self.assertEqual(bot._pregame_locked_name, "Hush")
+        self.assertEqual(
+            res.window.last_activity(), ("AGENT SELECT", "LOCKED HUSH")
+        )
+        self.assertIn("Agent select detected (auto-lock: Hush)", self.log_text(res.log_dir))
+
+    def test_auto_lock_falls_back_to_random_when_preferred_agent_taken(self):
+        res = self.spawn(
+            owned_agents=[AGENT_CHAMBER, AGENT_RAZE, AGENT_HUSH],
+            preferred_agent_id=HUSH,
+        )
+        client, bot = res.client, res.bot
+        client.presence = pregame_presence()
+        client.pregame = pregame_info(taken=[HUSH])
+        bot._poll_state(self.clock.now)
+
+        self.assertEqual(
+            client.calls_named("lock_agent"), [("lock_agent", MATCH_ID, CHAMBER)]
+        )
+        self.assertEqual(
+            res.window.last_activity(), ("AGENT SELECT", "LOCKED CHAMBER")
+        )
+        self.assertIn(
+            "Preferred agent Hush is already taken; falling back to random owned agent",
+            self.log_text(res.log_dir),
+        )
+
+    def test_auto_lock_falls_back_to_random_when_preferred_agent_not_owned(self):
+        res = self.spawn(
+            owned_agents=[AGENT_CHAMBER, AGENT_RAZE],
+            preferred_agent_id=HUSH,
+        )
+        client, bot = res.client, res.bot
+        client.presence = pregame_presence()
+        client.pregame = pregame_info()
+        bot._poll_state(self.clock.now)
+
+        self.assertEqual(
+            client.calls_named("lock_agent"), [("lock_agent", MATCH_ID, CHAMBER)]
+        )
+        self.assertIn(
+            "Preferred agent Hush is not owned; falling back to random owned agent",
+            self.log_text(res.log_dir),
+        )
+
+    def test_auto_lock_falls_back_on_409_when_preferred_agent_sniped(self):
+        res = self.spawn(
+            owned_agents=[AGENT_CHAMBER, AGENT_RAZE, AGENT_HUSH],
+            preferred_agent_id=HUSH,
+        )
+        client, bot = res.client, res.bot
+        client.presence = pregame_presence()
+        client.pregame = pregame_info()
+        client.lock_script = [
+            RiotRequestError("already taken", status=409),
+            None,
+        ]
+        bot._poll_state(self.clock.now)
+
+        self.assertEqual(
+            client.calls_named("lock_agent"),
+            [("lock_agent", MATCH_ID, HUSH), ("lock_agent", MATCH_ID, CHAMBER)],
+        )
+        self.assertEqual(bot._pregame_locked_name, "Chamber")
+        self.assertEqual(
+            res.window.last_activity(), ("AGENT SELECT", "LOCKED CHAMBER")
+        )
+
     def test_auto_lock_excludes_taken_agents_from_candidates(self):
         res = self.spawn(
             owned_agents=[AGENT_CHAMBER, AGENT_RAZE, AGENT_HUSH],

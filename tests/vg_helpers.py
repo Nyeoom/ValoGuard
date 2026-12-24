@@ -340,6 +340,7 @@ class BotHarness(unittest.TestCase):
         owned_agents=None,
         auto_requeue=False,
         auto_lock_agent=True,
+        preferred_agent_id=None,
         settings=None,
         client=None,
         **overrides,
@@ -349,9 +350,13 @@ class BotHarness(unittest.TestCase):
         n = self._spawn_count
         if settings is None:
             settings = SettingsStore(self.tmp_path / f"settings-{n}.json")
-            if auto_requeue or not auto_lock_agent:
+            if auto_requeue or not auto_lock_agent or preferred_agent_id is not None:
                 settings.update(
-                    {"auto_requeue": auto_requeue, "auto_lock_agent": auto_lock_agent}
+                    {
+                        "auto_requeue": auto_requeue,
+                        "auto_lock_agent": auto_lock_agent,
+                        "preferred_agent_id": preferred_agent_id,
+                    }
                 )
         if client is None:
             client = FakeClient(owned_agents=owned_agents)

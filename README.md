@@ -32,7 +32,7 @@ Never get AFK penalties again by using ValoGuard, the best anti-AFK optimized fo
 - [x] Valorant-themed native GUI (frameless, non-resizable)
 - [x] Real-time session timer and action counter
 - [x] Auto-requeue toggle (continue queuing after current match ends)
-- [x] Random owned-agent lock (locks a random owned agent during agent select)
+- [x] Agent auto-lock (choose a specific agent to lock, or random owned agent, with automatic fallback if taken/unowned)
 - [x] Alt-tab pause (stops movement keys when the game loses focus)
 - [x] Tested in all game modes
 - [x] No ban or penalties
@@ -41,19 +41,21 @@ Never get AFK penalties again by using ValoGuard, the best anti-AFK optimized fo
 
 ## Settings
 
-The settings menu (gear icon) contains two toggles:
+The settings menu (gear icon) lets you configure:
 
 | Setting | Default | Description |
 |---------|---------|-------------|
 | **Auto-requeue** | `false` | Choose whether the bot continues queuing after the current match ends. Enabled only when the bot was INGAME at match end. |
-| **Auto-lock agent** | `true` | Lock a random owned agent during agent select so the match doesn't dodge. |
+| **Agent Lock** | `true` | Automatically lock an agent during agent select so the match doesn't dodge. |
+| **Target Agent** | `null` (Random) | Pick a specific agent to lock first, or leave on **Random (Any Owned)**. If your chosen agent is already taken or not owned, ValoGuard automatically falls back to a random available owned agent. |
 
 Settings are saved atomically at `%APPDATA%\ValoGuard\settings.json` (fallback `~/.config/valoguard/settings.json` on Linux/macOS). The file contains:
 
 ```json
 {
   "auto_requeue": false,
-  "auto_lock_agent": true
+  "auto_lock_agent": true,
+  "preferred_agent_id": null
 }
 ```
 

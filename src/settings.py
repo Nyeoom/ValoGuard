@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
 from pathlib import Path
@@ -11,11 +12,19 @@ from pathlib import Path
 APP_DIR_NAME = "ValoGuard"
 SETTINGS_FILE_NAME = "settings.json"
 
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+
+_BOOL_KEYS = frozenset({"auto_requeue", "auto_lock_agent"})
+
 # Auto-requeue is opt-in because unwanted re-queues lead to agent-select dodges.
 # Auto-locking is on by default so a manually started queue does not dodge either.
+# preferred_agent_id=None locks a random owned agent; a UUID targets that agent.
 DEFAULT_SETTINGS = {
     "auto_requeue": False,
     "auto_lock_agent": True,
+    "preferred_agent_id": None,
 }
 
 
@@ -31,6 +40,29 @@ def default_settings_path() -> Path:
     return Path.home() / ".config" / "valoguard" / SETTINGS_FILE_NAME
 
 
+def _validate_value(key: str, value):
+    if key in _BOOL_KEYS:
+        if not isinstance(value, bool):
+            raise SettingsError(f"Setting '{key}' must be true or false.")
+        return value
+    if key == "preferred_agent_id":
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise SettingsError(
+                "Setting 'preferred_agent_id' must be a valid agent ID or null."
+            )
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return None
+        if not _UUID_RE.match(cleaned):
+            raise SettingsError(
+                "Setting 'preferred_agent_id' must be a valid agent ID or null."
+            )
+        return cleaned
+    raise SettingsError(f"Unknown setting: {key}")
+
+
 def validate_updates(updates) -> dict:
     """Validate a partial settings update and return only known keys."""
     if not isinstance(updates, dict):
@@ -39,9 +71,7 @@ def validate_updates(updates) -> dict:
     for key, value in updates.items():
         if key not in DEFAULT_SETTINGS:
             raise SettingsError(f"Unknown setting: {key}")
-        if not isinstance(value, bool):
-            raise SettingsError(f"Setting '{key}' must be true or false.")
-        clean[key] = value
+        clean[key] = _validate_value(key, value)
     return clean
 
 
@@ -77,11 +107,15 @@ class SettingsStore:
                         self.load_error = "Settings file must contain a JSON object."
                     else:
                         for key, default in DEFAULT_SETTINGS.items():
-                            value = parsed.get(key, default)
-                            if isinstance(value, bool):
-                                loaded[key] = value
-                            else:
-                                self.load_error = f"Ignored invalid value for setting '{key}'."
+                            if key not in parsed:
+                                loaded[key] = default
+                                continue
+                            try:
+                                loaded[key] = _validate_value(key, parsed[key])
+                            except SettingsError:
+                                self.load_error = (
+                                    f"Ignored invalid value for setting '{key}'."
+                                )
             self._settings = loaded
             return dict(loaded)
 

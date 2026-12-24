@@ -106,12 +106,21 @@ class MainApiTests(unittest.TestCase):
         result = api.save_settings({"auto_requeue": True, "auto_lock_agent": False})
         self.assertTrue(result["ok"])
         self.assertEqual(
-            result["settings"], {"auto_requeue": True, "auto_lock_agent": False}
+            result["settings"],
+            {
+                "auto_requeue": True,
+                "auto_lock_agent": False,
+                "preferred_agent_id": None,
+            },
         )
         # A fresh store over the same file sees the persisted values.
         self.assertEqual(
             SettingsStore(path).snapshot(),
-            {"auto_requeue": True, "auto_lock_agent": False},
+            {
+                "auto_requeue": True,
+                "auto_lock_agent": False,
+                "preferred_agent_id": None,
+            },
         )
 
     def test_save_settings_validation_error_returns_message(self):
@@ -146,6 +155,29 @@ class MainApiTests(unittest.TestCase):
         result = api.save_settings({"auto_requeue": True})
         self.assertFalse(result["ok"])
         self.assertIn("Could not save settings: kaboom", result["error"])
+
+
+    def test_get_agents_returns_sorted_agent_catalog(self):
+        api = main.Api(store=self.make_store())
+        result = api.get_agents()
+        self.assertTrue(result["ok"])
+        agents = result["agents"]
+        self.assertGreaterEqual(len(agents), 20)
+        names = [a["name"] for a in agents]
+        self.assertEqual(names, sorted(names, key=str.lower))
+        self.assertIn("Jett", names)
+        self.assertTrue(all("id" in a and "name" in a for a in agents))
+
+    def test_save_settings_preferred_agent_id(self):
+        jett = "add6443a-41bd-e414-f6ad-e58d267f4e95"
+        api = main.Api(store=self.make_store())
+        res = api.save_settings({"preferred_agent_id": jett})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["settings"]["preferred_agent_id"], jett)
+
+        bad = api.save_settings({"preferred_agent_id": "invalid"})
+        self.assertFalse(bad["ok"])
+        self.assertIn("preferred_agent_id", bad["error"])
 
     # ── start_bot / stop_bot ────────────────────────────────────────────────
     def test_start_bot_returns_true_and_forwards(self):

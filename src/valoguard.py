@@ -524,7 +524,13 @@ class ValoGuardBot:
             self._reset_pregame()
             self._last_queue_id = presence.queue_id or self._last_queue_id
             self._effective_state = "PREGAME"
-            lock_text = "auto-lock on" if settings["auto_lock_agent"] else "auto-lock off"
+            if not settings["auto_lock_agent"]:
+                lock_text = "auto-lock off"
+            elif settings.get("preferred_agent_id"):
+                target_name = self._client.agent_name(settings["preferred_agent_id"])
+                lock_text = f"auto-lock: {target_name}"
+            else:
+                lock_text = "auto-lock on"
             self._log_status(f"Agent select detected ({lock_text})")
         else:
             self._last_queue_id = presence.queue_id or self._last_queue_id
@@ -589,9 +595,9 @@ class ValoGuardBot:
             self._emit_activity("AGENT SELECT", f"LOCKED {name.upper()}")
             return
 
-        self._attempt_pregame_lock(info)
+        self._attempt_pregame_lock(info, preferred_agent_id=settings.get("preferred_agent_id"))
 
-    def _attempt_pregame_lock(self, info):
+    def _attempt_pregame_lock(self, info, preferred_agent_id=None):
         try:
             owned = self._client.get_owned_agents()
         except RiotRequestError as exc:
@@ -626,7 +632,24 @@ class ValoGuardBot:
             self._emit_activity("AGENT SELECT", "WAITING - ALL OWNED TAKEN")
             return
         self._pregame_waiting_for_agent = False
-        self._rng.shuffle(candidates)
+
+        target_id = (preferred_agent_id or "").strip().lower() or None
+        if target_id:
+            preferred = [a for a in candidates if a.id.lower() == target_id]
+            others = [a for a in candidates if a.id.lower() != target_id]
+            self._rng.shuffle(others)
+            if preferred:
+                candidates = preferred + others
+            else:
+                owned_ids = {a.id.lower() for a in owned}
+                target_name = self._client.agent_name(target_id)
+                reason = "already taken" if target_id in owned_ids else "not owned"
+                self._log_status(
+                    f"Preferred agent {target_name} is {reason}; falling back to random owned agent"
+                )
+                candidates = others
+        else:
+            self._rng.shuffle(candidates)
 
         last_error = None
         for agent in candidates[:LOCK_CANDIDATES_PER_POLL]:

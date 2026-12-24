@@ -24,7 +24,7 @@ from settings import (  # noqa: E402
 class SettingsValidationTests(unittest.TestCase):
     def test_defaults(self):
         self.assertEqual(
-            DEFAULT_SETTINGS, {"auto_requeue": False, "auto_lock_agent": True}
+            DEFAULT_SETTINGS, {"auto_requeue": False, "auto_lock_agent": True, "preferred_agent_id": None}
         )
 
     def test_validate_accepts_known_booleans(self):
@@ -50,6 +50,28 @@ class SettingsValidationTests(unittest.TestCase):
                 validate_updates({"auto_lock_agent": value})
 
 
+
+    def test_validate_preferred_agent_id_accepts_uuid_null_and_empty(self):
+        jett = "ADD6443A-41BD-E414-F6AD-E58D267F4E95"
+        self.assertEqual(
+            validate_updates({"preferred_agent_id": jett}),
+            {"preferred_agent_id": jett.lower()},
+        )
+        self.assertEqual(
+            validate_updates({"preferred_agent_id": None}),
+            {"preferred_agent_id": None},
+        )
+        self.assertEqual(
+            validate_updates({"preferred_agent_id": "   "}),
+            {"preferred_agent_id": None},
+        )
+
+    def test_validate_preferred_agent_id_rejects_invalid_values(self):
+        for bad in ("jett", "not-a-uuid", 123, True, [], {}):
+            with self.assertRaises(SettingsError):
+                validate_updates({"preferred_agent_id": bad})
+
+
 class SettingsStoreTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="valoguard-settings-")
@@ -66,11 +88,11 @@ class SettingsStoreTests(unittest.TestCase):
     def test_update_persists_and_reloads(self):
         store = SettingsStore(self.path)
         saved = store.update({"auto_requeue": True})
-        self.assertEqual(saved, {"auto_requeue": True, "auto_lock_agent": True})
+        self.assertEqual(saved, {"auto_requeue": True, "auto_lock_agent": True, "preferred_agent_id": None})
         self.assertEqual(store.snapshot(), saved)
 
         raw = json.loads(self.path.read_text(encoding="utf-8"))
-        self.assertEqual(raw, {"auto_requeue": True, "auto_lock_agent": True})
+        self.assertEqual(raw, {"auto_requeue": True, "auto_lock_agent": True, "preferred_agent_id": None})
 
         reloaded = SettingsStore(self.path)
         self.assertEqual(reloaded.snapshot(), saved)
@@ -81,7 +103,7 @@ class SettingsStoreTests(unittest.TestCase):
         store.update({"auto_requeue": True})
         store.update({"auto_lock_agent": False})
         self.assertEqual(
-            store.snapshot(), {"auto_requeue": True, "auto_lock_agent": False}
+            store.snapshot(), {"auto_requeue": True, "auto_lock_agent": False, "preferred_agent_id": None}
         )
 
     def test_failed_validation_does_not_change_state_or_file(self):
@@ -95,7 +117,7 @@ class SettingsStoreTests(unittest.TestCase):
         before = self.path.read_text(encoding="utf-8")
         with self.assertRaises(SettingsError):
             store.update({"auto_requeue": False, "unknown": True})
-        self.assertEqual(store.snapshot(), {"auto_requeue": True, "auto_lock_agent": True})
+        self.assertEqual(store.snapshot(), {"auto_requeue": True, "auto_lock_agent": True, "preferred_agent_id": None})
         self.assertEqual(self.path.read_text(encoding="utf-8"), before)
 
     def test_snapshot_is_a_copy(self):
@@ -126,7 +148,7 @@ class SettingsStoreTests(unittest.TestCase):
         )
         store = SettingsStore(self.path)
         self.assertEqual(
-            store.snapshot(), {"auto_requeue": False, "auto_lock_agent": False}
+            store.snapshot(), {"auto_requeue": False, "auto_lock_agent": False, "preferred_agent_id": None}
         )
         self.assertIn("auto_requeue", store.load_error)
 
@@ -135,7 +157,7 @@ class SettingsStoreTests(unittest.TestCase):
         self.path.write_text(json.dumps({"auto_requeue": True}), encoding="utf-8")
         store = SettingsStore(self.path)
         self.assertEqual(
-            store.snapshot(), {"auto_requeue": True, "auto_lock_agent": True}
+            store.snapshot(), {"auto_requeue": True, "auto_lock_agent": True, "preferred_agent_id": None}
         )
         self.assertIsNone(store.load_error)
 
@@ -146,7 +168,7 @@ class SettingsStoreTests(unittest.TestCase):
         store.update({"auto_requeue": True})
         reloaded = SettingsStore(self.path)
         self.assertEqual(
-            reloaded.snapshot(), {"auto_requeue": True, "auto_lock_agent": True}
+            reloaded.snapshot(), {"auto_requeue": True, "auto_lock_agent": True, "preferred_agent_id": None}
         )
         self.assertIsNone(reloaded.load_error)
 
@@ -205,6 +227,21 @@ class SettingsStoreTests(unittest.TestCase):
             path = default_settings_path()
         self.assertEqual(path.name, "settings.json")
         self.assertEqual(path.parent.name, "valoguard")
+
+
+
+    def test_preferred_agent_id_persists_and_clears(self):
+        jett = "add6443a-41bd-e414-f6ad-e58d267f4e95"
+        store = SettingsStore(self.path)
+        saved = store.update({"preferred_agent_id": jett.upper()})
+        self.assertEqual(saved["preferred_agent_id"], jett)
+        reloaded = SettingsStore(self.path)
+        self.assertEqual(reloaded.snapshot()["preferred_agent_id"], jett)
+        self.assertIsNone(reloaded.load_error)
+
+        cleared = reloaded.update({"preferred_agent_id": None})
+        self.assertIsNone(cleared["preferred_agent_id"])
+        self.assertIsNone(SettingsStore(self.path).snapshot()["preferred_agent_id"])
 
 
 if __name__ == "__main__":

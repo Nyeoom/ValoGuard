@@ -81,6 +81,16 @@ AGENT_NAMES = {
 _AGENT_NAMES_LOWER = {key.lower(): value for key, value in AGENT_NAMES.items()}
 
 
+def list_known_agents() -> list[dict[str, str]]:
+    """Return the built-in playable agent catalog sorted alphabetically by name."""
+    return [
+        {"id": agent_id, "name": name}
+        for agent_id, name in sorted(
+            _AGENT_NAMES_LOWER.items(), key=lambda item: item[1].lower()
+        )
+    ]
+
+
 class RiotError(Exception):
     """Base class for Riot integration errors."""
 

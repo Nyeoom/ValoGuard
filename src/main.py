@@ -6,6 +6,7 @@ try:
 except ImportError:  # Allows importing Api in headless test environments.
     webview = None
 
+from riot import list_known_agents
 from settings import DEFAULT_SETTINGS, SettingsError, SettingsStore
 from valoguard import ValoGuardBot
 
@@ -60,6 +61,13 @@ class Api:
                 "error": f"Could not save settings: {exc}",
             }
         return {"ok": True, "settings": saved}
+
+    def get_agents(self):
+        try:
+            agents = list_known_agents()
+        except Exception as exc:
+            return {"ok": False, "agents": [], "error": f"Could not load agents: {exc}"}
+        return {"ok": True, "agents": agents}
 
     def start_bot(self):
         try:
