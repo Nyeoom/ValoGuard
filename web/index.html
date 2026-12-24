@@ -31,6 +31,9 @@
       rel="stylesheet"
     />
     <style>
+      [hidden] {
+        display: none !important;
+      }
       body {
         overflow: hidden;
       }
@@ -75,21 +78,107 @@
           opacity 0.15s,
           background 0.15s;
         cursor: pointer;
+        background: transparent;
+        border: 0;
+        padding: 0;
+        color: white;
       }
       .win-btn:hover {
+        opacity: 1;
+      }
+      .win-btn:focus-visible {
+        outline: 2px solid rgba(255, 255, 255, 0.75);
+        outline-offset: -2px;
         opacity: 1;
       }
       #btn-close:hover {
         background: rgba(255, 255, 255, 0.15);
       }
-      #btn-min:hover {
+      #btn-min:hover,
+      #btn-settings:hover {
         background: rgba(255, 255, 255, 0.1);
+      }
+      #btn-settings.is-active {
+        opacity: 1;
+        background: rgba(255, 255, 255, 0.18);
+      }
+
+      /* ── settings overlay ── */
+      .settings-panel {
+        position: absolute;
+        top: 38px;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 50;
+        background: linear-gradient(180deg, #16222d 0%, #0f1923 100%);
+        clip-path: polygon(
+          0 0,
+          100% 0,
+          100% 100%,
+          24px 100%,
+          0 calc(100% - 24px)
+        );
+      }
+      .vg-switch {
+        position: relative;
+        flex: 0 0 auto;
+        width: 44px;
+        height: 22px;
+        padding: 0;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: rgba(15, 25, 35, 0.9);
+        cursor: pointer;
+        transition:
+          background 0.18s,
+          border-color 0.18s,
+          box-shadow 0.18s,
+          opacity 0.18s;
+        clip-path: polygon(
+          5px 0,
+          100% 0,
+          100% calc(100% - 5px),
+          calc(100% - 5px) 100%,
+          0 100%,
+          0 5px
+        );
+      }
+      .vg-switch:hover:not(:disabled) {
+        border-color: rgba(255, 70, 85, 0.65);
+      }
+      .vg-switch:focus-visible {
+        outline: 2px solid rgba(255, 70, 85, 0.85);
+        outline-offset: 2px;
+      }
+      .vg-switch:disabled {
+        opacity: 0.55;
+        cursor: progress;
+      }
+      .vg-switch-knob {
+        position: absolute;
+        top: 3px;
+        left: 3px;
+        width: 14px;
+        height: 14px;
+        background: rgba(255, 255, 255, 0.32);
+        transition:
+          transform 0.18s ease,
+          background 0.18s ease;
+      }
+      .vg-switch[aria-checked="true"] {
+        background: #ff4655;
+        border-color: #ff4655;
+        box-shadow: 0 0 12px rgba(255, 70, 85, 0.35);
+      }
+      .vg-switch[aria-checked="true"] .vg-switch-knob {
+        transform: translateX(22px);
+        background: #ffffff;
       }
     </style>
   </head>
-  <body class="font-valo bg-muted h-screen flex select-none overflow-hidden">
+  <body class="font-valo bg-muted h-screen flex select-none overflow-hidden relative">
     <div
-      class="clip-card w-full flex flex-col"
+      class="clip-card w-full h-full flex flex-col"
       style="
         box-shadow:
           0 0 0 1px rgba(255, 255, 255, 0.04),
@@ -98,7 +187,7 @@
     >
       <!-- top bar / custom titlebar -->
       <div
-        class="drag flex items-center justify-between px-5"
+        class="drag flex items-center justify-between px-5 shrink-0"
         style="
           background: linear-gradient(90deg, #ff4655 0%, #cc2233 100%);
           height: 36px;
@@ -116,9 +205,36 @@
         </div>
         <div class="flex items-center gap-1 no-drag">
           <span
-            class="text-white/85 text-[9px] tracking-[0.35em] uppercase font-semibold mr-3"
+            class="text-white/85 text-[9px] tracking-[0.35em] uppercase font-semibold mr-2"
             >Anti‑AFK // v3</span
           >
+          <button
+            type="button"
+            class="win-btn"
+            id="btn-settings"
+            onclick="toggleSettings()"
+            title="Settings"
+            aria-label="Open settings"
+            aria-expanded="false"
+            aria-controls="settings-panel"
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="3"></circle>
+              <path
+                d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
+              ></path>
+            </svg>
+          </button>
           <div
             class="win-btn"
             id="btn-min"
@@ -159,13 +275,13 @@
 
       <!-- red accent line -->
       <div
-        class="h-[2px] w-full"
+        class="h-[2px] w-full shrink-0"
         style="background: linear-gradient(90deg, #ff4655 0%, transparent 70%)"
       ></div>
 
       <!-- status hero -->
       <div
-        class="bg-panel relative px-6 py-5 overflow-hidden"
+        class="bg-panel relative px-6 py-4 overflow-hidden shrink-0"
         style="border-bottom: 1px solid rgba(255, 255, 255, 0.05)"
       >
         <!-- hatch pattern -->
@@ -190,7 +306,7 @@
         ></div>
 
         <p
-          class="text-white text-[8px] tracking-[0.6em] uppercase font-semibold mb-3"
+          class="text-white text-[8px] tracking-[0.6em] uppercase font-semibold mb-2"
         >
           Protocol Status
         </p>
@@ -201,8 +317,21 @@
           ></div>
           <span
             id="status"
-            class="text-[22px] text-white/50 font-bold tracking-[0.3em] uppercase transition-all duration-500"
+            class="text-[22px] text-white/50 font-bold tracking-[0.3em] uppercase transition-all duration-500 leading-none"
             >STANDBY</span
+          >
+        </div>
+        <!-- live activity line -->
+        <div class="mt-2.5 flex items-center gap-2 min-w-0 pr-16">
+          <span
+            class="w-1.5 h-1.5 rotate-45 shrink-0"
+            style="background: rgba(255, 70, 85, 0.7)"
+          ></span>
+          <span
+            id="activity"
+            class="text-white/40 text-[9px] tracking-[0.2em] uppercase font-semibold truncate"
+            aria-live="polite"
+            >AUTO-REQUEUE OFF · RANDOM AGENT LOCK ON</span
           >
         </div>
         <!-- agent id tag -->
@@ -218,11 +347,11 @@
 
       <!-- stats row -->
       <div
-        class="bg-panel grid grid-cols-2"
+        class="bg-panel grid grid-cols-2 shrink-0"
         style="border-bottom: 1px solid rgba(255, 255, 255, 0.05)"
       >
         <div
-          class="px-6 py-4"
+          class="px-6 py-3.5"
           style="border-right: 1px solid rgba(255, 255, 255, 0.05)"
         >
           <p
@@ -232,12 +361,12 @@
           </p>
           <p
             id="session-time"
-            class="text-white/65 text-[17px] font-bold tabular-nums tracking-wider"
+            class="text-white/65 text-[17px] font-bold tabular-nums tracking-wider leading-none"
           >
             00:00:00
           </p>
         </div>
-        <div class="px-6 py-4">
+        <div class="px-6 py-3.5">
           <p
             class="text-white/20 text-[8px] tracking-[0.5em] uppercase font-semibold mb-1.5"
           >
@@ -245,7 +374,7 @@
           </p>
           <p
             id="action-count"
-            class="text-white/65 text-[17px] font-bold tabular-nums tracking-wider"
+            class="text-white/65 text-[17px] font-bold tabular-nums tracking-wider leading-none"
           >
             0
           </p>
@@ -253,7 +382,7 @@
       </div>
 
       <!-- buttons -->
-      <div class="bg-panel flex gap-3 px-5 py-4">
+      <div class="bg-panel flex flex-1 items-center gap-3 px-5 py-3 min-h-0">
         <button
           id="start-btn"
           onclick="startBot()"
@@ -277,7 +406,7 @@
 
       <!-- footer -->
       <div
-        class="bg-muted px-5 py-2 flex items-center justify-between"
+        class="bg-muted px-5 py-2 flex items-center justify-between shrink-0"
         style="border-top: 1px solid rgba(255, 255, 255, 0.04)"
       >
         <div class="flex items-center gap-1.5">
@@ -293,6 +422,148 @@
         <span class="text-white/10 text-[8px] tracking-widest font-mono"
           >VAFK//SYS</span
         >
+      </div>
+    </div>
+
+    <!-- settings overlay -->
+    <div
+      id="settings-panel"
+      class="settings-panel"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-title"
+      hidden
+    >
+      <div
+        class="absolute inset-0 pointer-events-none opacity-[0.03]"
+        style="
+          background: repeating-linear-gradient(
+            -45deg,
+            #ff4655 0px,
+            #ff4655 1px,
+            transparent 1px,
+            transparent 7px
+          );
+        "
+      ></div>
+      <div
+        class="absolute left-0 top-0 bottom-0 w-[3px] pointer-events-none"
+        style="
+          background: linear-gradient(180deg, #ff4655 0%, transparent 100%);
+        "
+      ></div>
+
+      <div class="relative h-full flex flex-col px-6 pt-5 pb-5">
+        <div class="flex items-start justify-between">
+          <div>
+            <p
+              class="text-valo text-[8px] tracking-[0.6em] uppercase font-semibold mb-1.5"
+            >
+              Configuration
+            </p>
+            <h2
+              id="settings-title"
+              class="text-white text-[20px] font-bold tracking-[0.3em] uppercase leading-none"
+            >
+              Settings
+            </h2>
+          </div>
+          <span
+            class="text-white/15 text-[8px] tracking-[0.4em] uppercase font-semibold mt-1"
+            >Agent ID · VG‑001</span
+          >
+        </div>
+        <p class="text-white/35 text-[10px] tracking-[0.08em] mt-2.5 mb-3.5">
+          Changes apply live to the running bot and save automatically.
+        </p>
+
+        <div class="flex flex-col gap-2">
+          <div
+            class="flex items-center justify-between gap-4 pl-4 pr-4 py-3"
+            style="
+              background: rgba(26, 37, 48, 0.85);
+              border: 1px solid rgba(255, 255, 255, 0.05);
+              border-left: 2px solid #ff4655;
+            "
+          >
+            <div class="min-w-0">
+              <p
+                class="text-white text-[11px] font-bold tracking-[0.25em] uppercase leading-tight"
+              >
+                Auto‑Requeue
+              </p>
+              <p class="text-white/40 text-[10px] tracking-[0.04em] leading-snug mt-1">
+                Rejoin the same queue after your match ends.
+              </p>
+            </div>
+            <button
+              type="button"
+              id="toggle-requeue"
+              class="vg-switch"
+              role="switch"
+              aria-checked="false"
+              aria-label="Auto-requeue after match ends"
+              onclick="toggleSetting('auto_requeue')"
+            >
+              <span class="vg-switch-knob"></span>
+            </button>
+          </div>
+
+          <div
+            class="flex items-center justify-between gap-4 pl-4 pr-4 py-3"
+            style="
+              background: rgba(26, 37, 48, 0.85);
+              border: 1px solid rgba(255, 255, 255, 0.05);
+              border-left: 2px solid #ff4655;
+            "
+          >
+            <div class="min-w-0">
+              <p
+                class="text-white text-[11px] font-bold tracking-[0.25em] uppercase leading-tight"
+              >
+                Random Agent Lock
+              </p>
+              <p class="text-white/40 text-[10px] tracking-[0.04em] leading-snug mt-1">
+                Lock a random owned agent during agent select.
+              </p>
+            </div>
+            <button
+              type="button"
+              id="toggle-agent"
+              class="vg-switch"
+              role="switch"
+              aria-checked="true"
+              aria-label="Lock a random owned agent during agent select"
+              onclick="toggleSetting('auto_lock_agent')"
+            >
+              <span class="vg-switch-knob"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="mt-auto flex items-end justify-between gap-4 pt-3">
+          <button
+            type="button"
+            id="settings-back"
+            onclick="closeSettings()"
+            class="clip-btn-l shrink-0 px-5 py-[9px] text-[10px] font-bold tracking-[0.3em] uppercase transition-all hover:brightness-125 active:scale-[0.97]"
+            style="
+              background: rgba(255, 70, 85, 0.14);
+              border: 1px solid rgba(255, 70, 85, 0.45);
+              color: #ff7a84;
+            "
+          >
+            ←&nbsp;&nbsp;BACK
+          </button>
+          <p
+            id="settings-status"
+            class="text-white/35 text-[9px] tracking-[0.18em] uppercase font-semibold text-right leading-snug line-clamp-2 max-w-[240px]"
+            role="status"
+            aria-live="polite"
+          >
+            Up to date
+          </p>
+        </div>
       </div>
     </div>
 

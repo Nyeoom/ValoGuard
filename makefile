@@ -1,5 +1,5 @@
 
-.PHONY: dev build install clean
+.PHONY: dev build install clean test
 
 dev:
 	python src/main.py
@@ -12,3 +12,6 @@ install:
 
 clean:
 	python -c "import shutil; [shutil.rmtree(d, ignore_errors=True) for d in ['dist', 'build', '__pycache__']]"
+
+test:
+	python -m unittest discover -s tests

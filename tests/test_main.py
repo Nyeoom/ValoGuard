@@ -1,0 +1,269 @@
+"""Tests for the ValoGuard API bridge (src/main.py)."""
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from settings import DEFAULT_SETTINGS, SettingsError, SettingsStore  # noqa: E402
+from valoguard import ValoGuardBot  # noqa: E402
+
+import main  # noqa: E402
+
+
+class FakeWindow:
+    def __init__(self):
+        self.destroyed = False
+        self.minimized = False
+
+    def destroy(self):
+        self.destroyed = True
+
+    def minimize(self):
+        self.minimized = True
+
+
+class FakeBot:
+    """Scriptable bot double that never spawns threads or touches the network."""
+
+    def __init__(self, start_result=True, start_error=None):
+        self.start_result = start_result
+        self.start_error = start_error
+        self.start_calls = 0
+        self.stop_calls = []
+        self.statuses = []
+
+    def start_async(self):
+        self.start_calls += 1
+        if self.start_error is not None:
+            raise self.start_error
+        return self.start_result
+
+    def stop(self, wait=False, timeout=None):
+        self.stop_calls.append((wait, timeout))
+
+    def _safe_status(self, message):
+        self.statuses.append(message)
+
+
+class MainApiTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="valoguard-main-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp_path = Path(tmp.name)
+
+        self.original_win = main.win
+        self.addCleanup(setattr, main, "win", self.original_win)
+        main.win = None
+
+    def make_store(self, name="settings.json"):
+        return SettingsStore(self.tmp_path / name)
+
+    def make_bot(self, **kwargs):
+        return FakeBot(**kwargs)
+
+    # ── get_settings ────────────────────────────────────────────────────────
+    def test_get_settings_defaults(self):
+        api = main.Api(store=self.make_store())
+        result = api.get_settings()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["settings"], dict(DEFAULT_SETTINGS))
+        self.assertNotIn("warning", result)
+
+    def test_get_settings_with_warning(self):
+        store = self.make_store()
+        store.load_error = "Could not read settings file: boom"
+        api = main.Api(store=store)
+        result = api.get_settings()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["warning"], "Could not read settings file: boom")
+        self.assertEqual(result["settings"], dict(DEFAULT_SETTINGS))
+
+    def test_get_settings_snapshot_exception_returns_error(self):
+        class BrokenStore:
+            def __init__(self):
+                self.load_error = None
+
+            def snapshot(self):
+                raise RuntimeError("boom")
+
+        api = main.Api(store=BrokenStore())
+        result = api.get_settings()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["settings"], dict(DEFAULT_SETTINGS))
+        self.assertIn("Could not load settings: boom", result["error"])
+
+    # ── save_settings ───────────────────────────────────────────────────────
+    def test_save_settings_success_persists(self):
+        path = self.tmp_path / "persisted.json"
+        store = SettingsStore(path)
+        api = main.Api(store=store)
+        result = api.save_settings({"auto_requeue": True, "auto_lock_agent": False})
+        self.assertTrue(result["ok"])
+        self.assertEqual(
+            result["settings"], {"auto_requeue": True, "auto_lock_agent": False}
+        )
+        # A fresh store over the same file sees the persisted values.
+        self.assertEqual(
+            SettingsStore(path).snapshot(),
+            {"auto_requeue": True, "auto_lock_agent": False},
+        )
+
+    def test_save_settings_validation_error_returns_message(self):
+        api = main.Api(store=self.make_store())
+        result = api.save_settings({"auto_requeue": "yes"})
+        self.assertFalse(result["ok"])
+        self.assertIn("Setting 'auto_requeue' must be true or false.", result["error"])
+        self.assertEqual(result["settings"], dict(DEFAULT_SETTINGS))
+
+        result = api.save_settings({"unknown_key": True})
+        self.assertFalse(result["ok"])
+        self.assertIn("Unknown setting: unknown_key", result["error"])
+
+    def test_save_settings_write_failure_returns_message(self):
+        store = self.make_store(name="blocked.json")
+        (self.tmp_path / "blocked.json").write_text("x", encoding="utf-8")
+        store.path = self.tmp_path  # a directory -> write fails
+        api = main.Api(store=store)
+        result = api.save_settings({"auto_requeue": True})
+        self.assertFalse(result["ok"])
+        self.assertIn("Could not save settings", result["error"])
+
+    def test_save_settings_unexpected_exception_returns_message(self):
+        class ExplodingStore:
+            def update(self, updates):
+                raise RuntimeError("kaboom")
+
+            def snapshot(self):
+                return dict(DEFAULT_SETTINGS)
+
+        api = main.Api(store=ExplodingStore())
+        result = api.save_settings({"auto_requeue": True})
+        self.assertFalse(result["ok"])
+        self.assertIn("Could not save settings: kaboom", result["error"])
+
+    # ── start_bot / stop_bot ────────────────────────────────────────────────
+    def test_start_bot_returns_true_and_forwards(self):
+        bot = self.make_bot(start_result=True)
+        api = main.Api(bot_instance=bot)
+        self.assertTrue(api.start_bot())
+        self.assertEqual(bot.start_calls, 1)
+
+    def test_start_bot_returns_false_when_rejected(self):
+        bot = self.make_bot(start_result=False)
+        api = main.Api(bot_instance=bot)
+        self.assertFalse(api.start_bot())
+        self.assertEqual(bot.start_calls, 1)
+
+    def test_start_bot_exception_logs_status_and_returns_false(self):
+        bot = self.make_bot(start_error=RuntimeError("lockfile busy"))
+        api = main.Api(bot_instance=bot)
+        self.assertFalse(api.start_bot())
+        self.assertEqual(len(bot.statuses), 1)
+        self.assertIn("Could not start ValoGuard", bot.statuses[0])
+        self.assertIn("lockfile busy", bot.statuses[0])
+
+    def test_stop_bot_calls_bot_stop(self):
+        bot = self.make_bot()
+        api = main.Api(bot_instance=bot)
+        self.assertTrue(api.stop_bot())
+        self.assertEqual(bot.stop_calls, [(False, None)])
+
+    # ── window helpers ──────────────────────────────────────────────────────
+    def test_minimize_window_with_window(self):
+        window = FakeWindow()
+        main.win = window
+        api = main.Api(bot_instance=self.make_bot())
+        self.assertTrue(api.minimize_window())
+        self.assertTrue(window.minimized)
+        self.assertFalse(window.destroyed)
+
+    def test_minimize_window_without_window(self):
+        main.win = None
+        api = main.Api(bot_instance=self.make_bot())
+        self.assertTrue(api.minimize_window())
+
+    def test_close_window_stops_bot_then_destroys_window(self):
+        bot = self.make_bot()
+        window = FakeWindow()
+        main.win = window
+        api = main.Api(bot_instance=bot)
+
+        order = []
+        real_stop = bot.stop
+
+        def recording_stop(wait=False, timeout=None):
+            order.append("stop")
+            real_stop(wait, timeout)
+
+        bot.stop = recording_stop
+        real_destroy = window.destroy
+
+        def recording_destroy():
+            order.append("destroy")
+            real_destroy()
+
+        window.destroy = recording_destroy
+
+        self.assertTrue(api.close_window())
+        self.assertEqual(order, ["stop", "destroy"])
+        self.assertEqual(bot.stop_calls, [(True, 2.0)])
+        self.assertTrue(window.destroyed)
+
+    def test_close_window_without_window_still_stops_bot(self):
+        bot = self.make_bot()
+        main.win = None
+        api = main.Api(bot_instance=bot)
+        self.assertTrue(api.close_window())
+        self.assertEqual(bot.stop_calls, [(True, 2.0)])
+
+    def test_close_window_uses_default_singleton_bot(self):
+        # Api() with no bot uses the module-level bot; close_window still stops.
+        api = main.Api(store=self.make_store())
+        with mock.patch.object(main.bot, "stop") as stop_mock:
+            self.assertTrue(api.close_window())
+        stop_mock.assert_called_once_with(wait=True, timeout=2.0)
+
+    # ── module wiring ───────────────────────────────────────────────────────
+    def test_module_level_objects(self):
+        self.assertIsInstance(main.bot, ValoGuardBot)
+        self.assertIsInstance(main.settings_store, SettingsStore)
+        self.assertEqual(main.WINDOW_WIDTH, 450)
+        self.assertEqual(main.WINDOW_HEIGHT, 360)
+        self.assertIn("icon.ico", main._icon)
+        # Module bot uses the module store.
+        self.assertIs(main.bot.settings, main.settings_store)
+
+    def test_api_defaults_use_module_singletons(self):
+        api = main.Api()
+        self.assertIs(api._bot, main.bot)
+        self.assertIs(api._store, main.settings_store)
+
+    def test_on_closed_stops_module_bot(self):
+        with mock.patch.object(main.bot, "stop") as stop_mock:
+            main._on_closed()
+        stop_mock.assert_called_once_with(wait=True, timeout=2.0)
+
+    def test_api_initial_state(self):
+        api = main.Api(store=self.make_store())
+        res = api.get_settings()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["settings"], dict(DEFAULT_SETTINGS))
+        res = api.save_settings({"auto_requeue": True})
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["settings"]["auto_requeue"])
+
+    def test_on_closed_uses_default_singleton_bot(self):
+        # Same as test_on_closed_stops_module_bot but without explicit mock
+        with mock.patch.object(main.bot, "stop") as stop_mock:
+            main._on_closed()
+        stop_mock.assert_called_once_with(wait=True, timeout=2.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
