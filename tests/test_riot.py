@@ -736,6 +736,46 @@ class RiotClientTests(unittest.TestCase):
         self.assertEqual(posts[1]["url"], f"https://glz-na-1.na.a.pvp.net/parties/v1/parties/{PARTY_ID}/matchmaking/join")
         self.assertEqual(posts[1]["body"], {})
 
+    def test_queue_mutations_tolerate_empty_and_partial_success_bodies(self):
+        client = self.make_client()
+        self.client = client
+        client.get_party()  # prime identity/region
+        queue_url = f"https://glz-na-1.na.a.pvp.net/parties/v1/parties/{PARTY_ID}/queue"
+        join_url = f"https://glz-na-1.na.a.pvp.net/parties/v1/parties/{PARTY_ID}/matchmaking/join"
+
+        for body in (
+            "",  # completely empty 200 body
+            "{}",  # JSON object without party fields
+            json.dumps({"ID": PARTY_ID, "State": "MATCHMAKING", "Members": []}),
+            json.dumps([PARTY_ID]),  # unexpected JSON type
+            "not json",
+        ):
+            with self.subTest(body=body):
+                self.override[("POST", queue_url)] = HttpResponse(200, body)
+                self.override[("POST", join_url)] = HttpResponse(200, body)
+                # A successful mutation with an unparseable/partial body must
+                # not raise; callers only need to know the request succeeded.
+                self.assertIsNone(client.set_party_queue(PARTY_ID, "unrated"))
+                self.assertIsNone(client.join_queue(PARTY_ID))
+
+    def test_queue_mutation_partial_success_body_does_not_break_requeue_flow(self):
+        client = self.make_client()
+        self.client = client
+        client.get_party()
+        queue_url = f"https://glz-na-1.na.a.pvp.net/parties/v1/parties/{PARTY_ID}/queue"
+        join_url = f"https://glz-na-1.na.a.pvp.net/parties/v1/parties/{PARTY_ID}/matchmaking/join"
+        self.override[("POST", queue_url)] = HttpResponse(200, "")
+        self.override[("POST", join_url)] = HttpResponse(200, "{}")
+
+        self.assertIsNone(client.set_party_queue(PARTY_ID, "unrated"))
+        self.assertIsNone(client.join_queue(PARTY_ID))
+
+        # Real transport/server errors still raise.
+        self.override[("POST", join_url)] = err(403, "FORBIDDEN", "not allowed")
+        with self.assertRaises(RiotRequestError) as ctx:
+            client.join_queue(PARTY_ID)
+        self.assertEqual(ctx.exception.status, 403)
+
     def test_owned_agents_uses_entitlements_and_cache(self):
         client = self.make_client()
         agents = client.get_owned_agents()

@@ -1,3 +1,4 @@
+import os
 import sys
 from pathlib import Path
 
@@ -11,7 +12,74 @@ from settings import DEFAULT_SETTINGS, SettingsError, SettingsStore
 from valoguard import ValoGuardBot
 
 WINDOW_WIDTH = 450
-WINDOW_HEIGHT = 360
+WINDOW_HEIGHT = 430
+SINGLE_INSTANCE_MUTEX = "Local\\ValoGuardSingleInstance"
+_ERROR_ALREADY_EXISTS = 183
+
+
+def acquire_single_instance(name=SINGLE_INSTANCE_MUTEX):
+    """Guard against two ValoGuard windows/workers running side by side.
+
+    Returns a truthy handle to keep alive while the app runs, or ``None`` when
+    another instance already owns the mutex. Fails open on non-Windows systems
+    or when the mutex cannot be created.
+    """
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_bool,
+            ctypes.c_wchar_p,
+        ]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+        handle = kernel32.CreateMutexW(None, True, name)
+        if not handle:
+            return True
+        if ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)
+            return None
+        return handle
+    except Exception:
+        return True
+
+
+def release_single_instance(handle):
+    """Release a handle returned by acquire_single_instance (used by tests)."""
+    if os.name != "nt" or not handle or handle is True:
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def _show_already_running_message():
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            "ValoGuard is already running.\n\n"
+            "Close the other ValoGuard window (check the system tray) "
+            "before starting a new one.",
+            "ValoGuard",
+            0x40,
+        )
+    except Exception:
+        pass
 
 _base = Path(sys._MEIPASS) if getattr(sys, 'frozen', False) else Path(__file__).parent.parent
 _icon = str(_base / 'assets' / 'icon.ico')
@@ -107,6 +175,10 @@ if __name__ == '__main__':
             "pywebview is required to run ValoGuard. "
             "Install dependencies with: pip install -r requirements.txt"
         )
+    _instance_handle = acquire_single_instance()
+    if _instance_handle is None:
+        _show_already_running_message()
+        raise SystemExit(0)
     api = Api()
     win = webview.create_window(
         'ValoGuard — Anti-AFK',

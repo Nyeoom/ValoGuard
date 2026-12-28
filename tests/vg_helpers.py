@@ -221,6 +221,14 @@ class FakeKeyboard:
         if key in self.down:
             self.down.remove(key)
 
+    def press_and_release(self, key):
+        if self.press_error is not None:
+            raise self.press_error
+        self.events.append(("press_and_release", key))
+
+    def write(self, text):
+        self.events.append(("write", text))
+
     @property
     def pressed(self):
         return [key for kind, key in self.events if kind == "press"]
@@ -228,6 +236,66 @@ class FakeKeyboard:
     @property
     def released(self):
         return [key for kind, key in self.events if kind == "release"]
+
+    @property
+    def taps(self):
+        return [key for kind, key in self.events if kind == "press_and_release"]
+
+    @property
+    def writes(self):
+        return [text for kind, text in self.events if kind == "write"]
+
+    @property
+    def chat_messages(self):
+        """Messages typed between a pair of Enter taps (chat commands)."""
+        messages = []
+        pending = []
+        for kind, value in self.events:
+            if kind == "write":
+                pending.append(value)
+            elif kind == "press_and_release" and value == "enter":
+                if pending:
+                    messages.append("".join(pending))
+                    pending = []
+        return messages
+
+
+class FakeFocus:
+    """Stand-in for valoguard.GameWindowFocus with a simulated foreground."""
+
+    def __init__(self, game_window=101, foreground=101):
+        self.game_window = game_window
+        self.foreground = foreground
+        self.focus_fails = False
+        self.calls = []
+
+    def find_game_window(self):
+        self.calls.append(("find_game_window",))
+        return self.game_window
+
+    def foreground_window(self):
+        self.calls.append(("foreground_window",))
+        return self.foreground
+
+    def focus_window(self, hwnd):
+        self.calls.append(("focus_window", hwnd))
+        if self.focus_fails:
+            return False
+        self.foreground = hwnd
+        return True
+
+    def restore_window(self, hwnd):
+        self.calls.append(("restore_window", hwnd))
+        if hwnd is not None:
+            self.foreground = hwnd
+        return True
+
+    def switches(self):
+        return [
+            call
+            for call in self.calls
+            if call[0] in ("focus_window", "restore_window")
+        ]
 
 
 class FakeWindow:
@@ -297,13 +365,8 @@ class BotHarness(unittest.TestCase):
         self.window = FakeWindow()
         self.clock = Clock()
         self.rng = FixedRng()
-        self.focus = True
-        self.focus_calls = 0
+        self.focus_helper = FakeFocus()
         self.bot = self.make_bot()
-
-    def focus_checker(self):
-        self.focus_calls += 1
-        return self.focus
 
     def make_bot(self, **overrides):
         params = dict(
@@ -315,7 +378,8 @@ class BotHarness(unittest.TestCase):
             clock=self.clock,
             sleeper=lambda seconds: None,
             rng=self.rng,
-            focus_checker=self.focus_checker,
+            focus_helper=self.focus_helper,
+            game_log_path=None,
         )
         params.update(overrides)
         return ValoGuardBot(**params)
@@ -340,6 +404,7 @@ class BotHarness(unittest.TestCase):
         owned_agents=None,
         auto_requeue=False,
         auto_lock_agent=True,
+        auto_surrender=False,
         preferred_agent_id=None,
         settings=None,
         client=None,
@@ -350,11 +415,17 @@ class BotHarness(unittest.TestCase):
         n = self._spawn_count
         if settings is None:
             settings = SettingsStore(self.tmp_path / f"settings-{n}.json")
-            if auto_requeue or not auto_lock_agent or preferred_agent_id is not None:
+            if (
+                auto_requeue
+                or not auto_lock_agent
+                or auto_surrender
+                or preferred_agent_id is not None
+            ):
                 settings.update(
                     {
                         "auto_requeue": auto_requeue,
                         "auto_lock_agent": auto_lock_agent,
+                        "auto_surrender": auto_surrender,
                         "preferred_agent_id": preferred_agent_id,
                     }
                 )
@@ -364,6 +435,14 @@ class BotHarness(unittest.TestCase):
         window = overrides.pop("window", FakeWindow())
         keyboard = overrides.pop("keyboard", FakeKeyboard())
         rng = overrides.pop("rng", FixedRng())
+        focus_helper = overrides.pop("focus_helper", FakeFocus())
+        if "game_log_path" in overrides:
+            game_log_path = overrides.pop("game_log_path")
+            if game_log_path is not None:
+                game_log_path = Path(game_log_path)
+        else:
+            game_log_path = self.tmp_path / f"shooter-{n}.log"
+            game_log_path.write_text("", encoding="utf-8")
         params = dict(
             settings=settings,
             client_factory=lambda: client,
@@ -373,7 +452,10 @@ class BotHarness(unittest.TestCase):
             clock=overrides.pop("clock", self.clock),
             sleeper=overrides.pop("sleeper", lambda seconds: None),
             rng=rng,
-            focus_checker=overrides.pop("focus_checker", lambda: True),
+            focus_helper=focus_helper,
+            game_log_path=(
+                str(game_log_path) if game_log_path is not None else None
+            ),
         )
         params.update(overrides)
         bot = ValoGuardBot(**params)
@@ -386,7 +468,16 @@ class BotHarness(unittest.TestCase):
             keyboard=keyboard,
             log_dir=log_dir,
             rng=rng,
+            focus_helper=focus_helper,
+            game_log_path=game_log_path,
         )
+
+    def append_game_log(self, target, *lines):
+        """Append lines to a bot's ShooterGame.log stand-in."""
+        path = getattr(target, "game_log_path", target)
+        with open(path, "a", encoding="utf-8", newline="\n") as handle:
+            for line in lines:
+                handle.write(line + "\n")
 
     def log_text(self, log_dir=None):
         path = Path(log_dir or self.log_dir) / "log.txt"

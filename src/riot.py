@@ -782,7 +782,15 @@ class RiotClient:
             return f"https://shared.{self._shard}.a.pvp.net"
         raise ValueError(f"unknown Riot API kind: {kind}")
 
-    def _api_request(self, kind: str, method: str, path: str, body=None, not_found_ok=False):
+    def _api_request(
+        self,
+        kind: str,
+        method: str,
+        path: str,
+        body=None,
+        not_found_ok=False,
+        tolerate_invalid_json=False,
+    ):
         self._ensure_glz()
         refreshed_auth = False
         refreshed_version = False
@@ -806,7 +814,17 @@ class RiotClient:
             if response.status == 404 and not_found_ok:
                 return None
             if 200 <= response.status < 300:
-                return self._decode_json(response, f"Riot API ({method} {path})")
+                try:
+                    return self._decode_json(
+                        response, f"Riot API ({method} {path})"
+                    )
+                except RiotRequestError:
+                    # Some mutation endpoints return a 2xx with a non-JSON
+                    # body (for example an empty proxy page). The request
+                    # itself succeeded, so callers may opt out of parsing.
+                    if tolerate_invalid_json:
+                        return None
+                    raise
 
             code, message = _parse_error_body(response.text)
 
@@ -863,23 +881,41 @@ class RiotClient:
             return None
         return parse_party(data, self._puuid)
 
-    def set_party_queue(self, party_id: str, queue_id: str) -> Party:
+    def _parse_party_mutation(self, data, party_id: str) -> Party | None:
+        """Parse a party mutation response, tolerating empty/partial 2xx bodies.
+
+        Party_ChangeQueue and Party_EnterMatchmakingQueue are documented to
+        return a party, but live responses can be empty or omit fields. The
+        mutation itself already succeeded, so an unparseable body is not an
+        error; callers that need current party state should re-read it with
+        get_party().
+        """
+        if not isinstance(data, dict):
+            return None
+        try:
+            return parse_party(data, self._puuid)
+        except RiotRequestError:
+            return None
+
+    def set_party_queue(self, party_id: str, queue_id: str) -> Party | None:
         data = self._api_request(
             "glz",
             "POST",
             f"/parties/v1/parties/{party_id}/queue",
             body={"queueID": queue_id},
+            tolerate_invalid_json=True,
         )
-        return parse_party(data, self._puuid)
+        return self._parse_party_mutation(data, party_id)
 
-    def join_queue(self, party_id: str) -> Party:
+    def join_queue(self, party_id: str) -> Party | None:
         data = self._api_request(
             "glz",
             "POST",
             f"/parties/v1/parties/{party_id}/matchmaking/join",
             body={},
+            tolerate_invalid_json=True,
         )
-        return parse_party(data, self._puuid)
+        return self._parse_party_mutation(data, party_id)
 
     def get_coregame_match_id(self) -> str | None:
         self._ensure_glz()

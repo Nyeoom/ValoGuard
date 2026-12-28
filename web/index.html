@@ -174,6 +174,25 @@
         transform: translateX(22px);
         background: #ffffff;
       }
+      .vg-state {
+        flex: 0 0 auto;
+        min-width: 28px;
+        text-align: right;
+        font-size: 9px;
+        font-weight: 700;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+        color: rgba(255, 255, 255, 0.35);
+        transition:
+          color 0.18s,
+          opacity 0.18s;
+      }
+      .vg-state[data-on="true"] {
+        color: #ff7a84;
+      }
+      .vg-state[data-saving="true"] {
+        opacity: 0.45;
+      }
 
       .vg-select {
         appearance: none;
@@ -378,7 +397,7 @@
             id="activity"
             class="text-white/40 text-[9px] tracking-[0.2em] uppercase font-semibold truncate"
             aria-live="polite"
-            >AUTO-REQUEUE OFF · AGENT LOCK: RANDOM</span
+            >AUTO-REQUEUE OFF · AGENT LOCK: RANDOM · SURRENDER OFF</span
           >
         </div>
         <!-- agent id tag -->
@@ -500,7 +519,7 @@
         "
       ></div>
 
-      <div class="relative h-full flex flex-col px-6 pt-4 pb-4">
+      <div class="relative h-full flex flex-col px-6 pt-4 pb-4 overflow-y-auto">
         <div class="flex items-start justify-between">
           <div>
             <p
@@ -543,17 +562,26 @@
                 Rejoin the same queue after your match ends.
               </p>
             </div>
-            <button
-              type="button"
-              id="toggle-requeue"
-              class="vg-switch"
-              role="switch"
-              aria-checked="false"
-              aria-label="Auto-requeue after match ends"
-              onclick="toggleSetting('auto_requeue')"
-            >
-              <span class="vg-switch-knob"></span>
-            </button>
+            <div class="flex items-center gap-2 shrink-0">
+              <span
+                id="state-requeue"
+                class="vg-state"
+                data-on="false"
+                aria-hidden="true"
+                >OFF</span
+              >
+              <button
+                type="button"
+                id="toggle-requeue"
+                class="vg-switch"
+                role="switch"
+                aria-checked="false"
+                aria-label="Auto-requeue after match ends"
+                onclick="toggleSetting('auto_requeue')"
+              >
+                <span class="vg-switch-knob"></span>
+              </button>
+            </div>
           </div>
 
           <div
@@ -578,17 +606,26 @@
                   Lock a random owned agent during agent select.
                 </p>
               </div>
-              <button
-                type="button"
-                id="toggle-agent"
-                class="vg-switch"
-                role="switch"
-                aria-checked="true"
-                aria-label="Auto-lock an agent during agent select"
-                onclick="toggleSetting('auto_lock_agent')"
-              >
-                <span class="vg-switch-knob"></span>
-              </button>
+              <div class="flex items-center gap-2 shrink-0">
+                <span
+                  id="state-agent"
+                  class="vg-state"
+                  data-on="true"
+                  aria-hidden="true"
+                  >ON</span
+                >
+                <button
+                  type="button"
+                  id="toggle-agent"
+                  class="vg-switch"
+                  role="switch"
+                  aria-checked="true"
+                  aria-label="Auto-lock an agent during agent select"
+                  onclick="toggleSetting('auto_lock_agent')"
+                >
+                  <span class="vg-switch-knob"></span>
+                </button>
+              </div>
             </div>
 
             <div
@@ -609,6 +646,47 @@
               >
                 <option value="">Random (Any Owned)</option>
               </select>
+            </div>
+          </div>
+
+          <div
+            class="flex items-center justify-between gap-4 px-4 py-2.5"
+            style="
+              background: rgba(26, 37, 48, 0.85);
+              border: 1px solid rgba(255, 255, 255, 0.05);
+              border-left: 2px solid #ff4655;
+            "
+          >
+            <div class="min-w-0">
+              <p
+                class="text-white text-[11px] font-bold tracking-[0.25em] uppercase leading-tight"
+              >
+                Round‑5 Surrender
+              </p>
+              <p class="text-white/40 text-[10px] tracking-[0.04em] leading-snug mt-0.5">
+                Send /ff at round 5, press F5 on surrender votes, and retry at
+                the second half if the vote fails.
+              </p>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <span
+                id="state-surrender"
+                class="vg-state"
+                data-on="false"
+                aria-hidden="true"
+                >OFF</span
+              >
+              <button
+                type="button"
+                id="toggle-surrender"
+                class="vg-switch"
+                role="switch"
+                aria-checked="false"
+                aria-label="Auto-surrender at round 5 and vote yes on surrender votes"
+                onclick="toggleSetting('auto_surrender')"
+              >
+                <span class="vg-switch-knob"></span>
+              </button>
             </div>
           </div>
         </div>

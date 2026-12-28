@@ -239,6 +239,72 @@ class LoggingAndEmissionTests(BotHarness):
             bot._log_status("hello")
         self.assertIn("ValoGuard log write failed", captured.getvalue())
 
+    def test_default_log_dir_uses_localappdata_and_falls_back(self):
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(
+            os.environ, {"LOCALAPPDATA": r"C:\Users\Test\AppData\Local"}
+        ):
+            self.assertEqual(
+                valoguard.default_log_dir(),
+                r"C:\Users\Test\AppData\Local\ValoGuard\logs",
+            )
+        with mock.patch.dict(
+            os.environ,
+            {"LOCALAPPDATA": "", "APPDATA": r"C:\Users\Test\AppData\Roaming"},
+            clear=False,
+        ):
+            self.assertEqual(
+                valoguard.default_log_dir(),
+                r"C:\Users\Test\AppData\Roaming\ValoGuard\logs",
+            )
+        with mock.patch.dict(
+            os.environ, {"LOCALAPPDATA": "", "APPDATA": ""}, clear=False
+        ):
+            self.assertEqual(
+                valoguard.default_log_dir(),
+                os.path.join(
+                    os.path.expanduser("~"), ".config", "valoguard", "logs"
+                ),
+            )
+
+    def test_default_game_log_path(self):
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(
+            os.environ, {"LOCALAPPDATA": r"C:\Users\Test\AppData\Local"}
+        ):
+            self.assertEqual(
+                valoguard.default_game_log_path(),
+                os.path.join(
+                    r"C:\Users\Test\AppData\Local",
+                    "VALORANT",
+                    "Saved",
+                    "Logs",
+                    "ShooterGame.log",
+                ),
+            )
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}, clear=False):
+            self.assertIsNone(valoguard.default_game_log_path())
+        self.assertIsNotNone(valoguard.default_log_dir())
+
+    def test_bot_uses_injected_paths_and_defaults(self):
+        bot = ValoGuardBot(
+            settings=self.store,
+            keyboard_module=self.keyboard,
+            window=self.window,
+            log_dir=str(self.log_dir),
+            game_log_path=None,
+        )
+        self.assertIsNone(bot._game_log_path)
+        self.assertIsInstance(bot._focus_helper, valoguard.GameWindowFocus)
+        bot._prepare_run()
+        self.assertIsNone(bot._game_log_identity)
+        self.assertEqual(bot._game_log_offset, 0)
+        self.assertEqual(bot._read_game_log_lines(), [])
+
     def test_emit_activity_dedupes_and_escapes(self):
         self.bot._emit_activity("in-game", 'say "hi"')
         self.assertEqual(
@@ -1068,7 +1134,7 @@ class AutoRequeueTests(BotHarness):
             res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY")
         )
 
-    def test_requeue_on_postgame_retries_every_6s_and_gives_up_after_30(self):
+    def test_requeue_on_postgame_retries_every_6s_until_lobby_is_reachable(self):
         res = self.spawn(auto_requeue=True)
         client, bot = res.client, res.bot
         client.presence = ingame_presence(queue_id="swiftplay")
@@ -1113,29 +1179,101 @@ class AutoRequeueTests(BotHarness):
         self.assertEqual(len(client.calls_named("join_queue")), 2)
         self.assertEqual(bot._requeue_attempts, 2)
 
+        # The post-game screen can stay up for several minutes (for example a
+        # player who leaves the post-game screen open). The requeue stays
+        # armed and keeps retrying every 6 seconds instead of giving up.
         for _ in range(40):
-            if not bot._pending_requeue:
-                break
             self.clock.advance(6.0)
             bot._poll_state(self.clock.now)
 
-        self.assertFalse(bot._pending_requeue)
-        self.assertEqual(bot._requeue_attempts, 0)
-        self.assertEqual(len(client.calls_named("join_queue")), 30)
-        self.assertEqual(bot._requeue_notice, "REQUEUE FAILED - SEE LOG")
+        self.assertTrue(bot._pending_requeue)
+        self.assertEqual(bot._requeue_attempts, 42)
+        self.assertEqual(len(client.calls_named("join_queue")), 42)
         self.assertEqual(
-            res.window.last_activity(), ("POST-GAME", "REQUEUE FAILED - SEE LOG")
+            res.window.last_activity(), ("POST-GAME", "RETRYING REQUEUE")
         )
         log = self.log_text(res.log_dir)
         self.assertEqual(
-            log.count("Auto-requeue failed while on post-game screen: cannot join from postgame"),
+            log.count("Auto-requeue attempt on post-game screen failed: cannot join from postgame"),
             1,
         )
+        self.assertNotIn("Auto-requeue failed while on post-game screen", log)
         self.assertNotIn("Auto-requeue attempt failed, retrying", log)
 
-        self.clock.advance(12.0)
+        # As soon as the party API accepts the join, the pending requeue goes
+        # through without waiting for the lobby screen to refresh.
+        client.join_error = None
+        self.clock.advance(6.0)
         bot._poll_state(self.clock.now)
-        self.assertEqual(len(client.calls_named("join_queue")), 30)
+        self.assertFalse(bot._pending_requeue)
+        self.assertEqual(bot._requeue_attempts, 0)
+        self.assertEqual(len(client.calls_named("join_queue")), 43)
+        self.assertEqual(
+            res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY")
+        )
+
+    def test_requeue_permanent_error_on_postgame_stops_immediately(self):
+        res = self.spawn(auto_requeue=True)
+        client, bot = res.client, res.bot
+        client.presence = ingame_presence()
+        client.core_match_id = MATCH_ID
+        bot._poll_state(self.clock.now)
+
+        client.party = make_party(is_owner=False)
+        client.core_match_id = None
+        bot._poll_state(self.clock.now)  # 404 #1
+        bot._poll_state(self.clock.now)  # 404 #2 -> POSTGAME + permanent error
+        self.assertEqual(bot._effective_state, "POSTGAME")
+        self.assertFalse(bot._pending_requeue)
+        self.assertEqual(bot._requeue_notice, "SKIPPED - NOT PARTY LEADER")
+        self.assertEqual(len(client.calls_named("join_queue")), 0)
+        self.assertEqual(
+            res.window.last_activity(), ("POST-GAME", "SKIPPED - NOT PARTY LEADER")
+        )
+        self.assertIn(
+            "Auto-requeue skipped/failed: Only the party leader can requeue.",
+            self.log_text(res.log_dir),
+        )
+
+        self.clock.advance(60.0)
+        bot._poll_state(self.clock.now)
+        self.assertEqual(len(client.calls_named("get_party")), 1)
+
+    def test_requeue_403_after_returning_to_menus_is_retried(self):
+        res = self.spawn(auto_requeue=True)
+        client, bot = res.client, res.bot
+        client.presence = ingame_presence()
+        client.core_match_id = MATCH_ID
+        bot._poll_state(self.clock.now)
+
+        client.presence = menus_presence()
+        client.join_error = RiotRequestError(
+            "forbidden",
+            status=403,
+            code="FORBIDDEN",
+            transient=False,
+        )
+        bot._poll_state(self.clock.now)
+        self.assertEqual(bot._effective_state, "MENUS")
+        self.assertTrue(bot._pending_requeue)
+        self.assertEqual(bot._requeue_attempts, 1)
+        self.assertEqual(len(client.calls_named("join_queue")), 1)
+        self.assertEqual(
+            res.window.last_activity(), ("LOBBY", "RETRYING REQUEUE")
+        )
+
+        client.join_error = None
+        self.clock.advance(1.0)
+        bot._poll_state(self.clock.now)  # too early (2s backoff)
+        self.assertEqual(len(client.calls_named("join_queue")), 1)
+        self.clock.advance(1.0)
+        bot._poll_state(self.clock.now)
+        self.assertFalse(bot._pending_requeue)
+        self.assertEqual(bot._requeue_attempts, 0)
+        self.assertEqual(len(client.calls_named("join_queue")), 2)
+        self.assertEqual(
+            res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY")
+        )
 
     def test_requeue_postgame_retry_resets_when_returning_to_menus(self):
         res = self.spawn(auto_requeue=True)
@@ -1463,7 +1601,8 @@ class AgentLockTests(BotHarness):
                 clock=clock,
                 sleeper=lambda seconds: None,
                 rng=random.Random(seed),
-                focus_checker=lambda: True,
+                focus_helper=None,
+                game_log_path=None,
             )
             bot._prepare_run()
             bot._poll_state(clock.now)
@@ -2089,6 +2228,520 @@ class IntegratedFlowTests(BotHarness):
         self.assertEqual(len(client.calls_named("join_queue")), 2)
         self.assertEqual(window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
         self.assertNotIn("stopBot()", window.scripts)
+
+
+ROUND_ENDED_LINE = (
+    "LogShooterGameState: Warning: AShooterGameState::OnRoundEnded for round '{index}'"
+)
+VOTE_REQUEST_LINE = "LogVoteControllerComponent: Requesting new vote {vote_type}"
+VOTE_BINDINGS_LINE = (
+    "LogVoteControllerComponent: Setting vote input bindings enabled to {value}"
+)
+MATCH_ENDED_LINE = (
+    "LogShooterGameState: Match Ended: Completion State: '{state}'. "
+    "Winning Team: Ally"
+)
+
+
+class SurrenderTests(BotHarness):
+    def spawn_ingame(self, auto_surrender=True, **overrides):
+        res = self.spawn(auto_surrender=auto_surrender, **overrides)
+        res.client.presence = ingame_presence(queue_id="competitive")
+        res.client.core_match_id = MATCH_ID
+        res.bot._poll_state(self.clock.now)
+        self.assertEqual(res.bot._effective_state, "INGAME")
+        self.assertTrue(res.bot._core_live_ok)
+        return res
+
+    def round_ended(self, res, index):
+        self.append_game_log(res, ROUND_ENDED_LINE.format(index=index))
+
+    def vote_request(self, res, vote_type="SurrenderVote_C"):
+        self.append_game_log(res, VOTE_REQUEST_LINE.format(vote_type=vote_type))
+
+    def vote_bindings(self, res, enabled):
+        self.append_game_log(
+            res, VOTE_BINDINGS_LINE.format(value=1 if enabled else 0)
+        )
+
+    def at(self, res, when):
+        res.bot._surrender_tick(when)
+
+    def assert_no_surrender_output(self, res):
+        self.assertEqual(res.keyboard.chat_messages, [])
+        self.assertEqual(res.keyboard.taps, [])
+        self.assertEqual(res.bot._action_count, 0)
+
+    # ── opt-in / timing ────────────────────────────────────────────────────
+    def test_surrender_is_off_by_default_and_does_nothing(self):
+        res = self.spawn_ingame(auto_surrender=False)
+        self.round_ended(res, 3)
+        self.at(res, 1000.0)
+        self.at(res, 1010.0)
+        self.vote_request(res)
+        self.vote_bindings(res, 1)
+        self.at(res, 1011.0)
+        self.vote_bindings(res, 0)
+        self.at(res, 1012.0)
+
+        self.assert_no_surrender_output(res)
+        self.assertFalse(res.bot._surrender_round5_requested)
+        log = self.log_text(res.log_dir)
+        self.assertNotIn("SURRENDER REQUEST", log)
+        self.assertNotIn("SURRENDER VOTE", log)
+        self.assertNotIn("Surrender", log)
+
+    def test_round5_sends_ff_once_after_short_delay(self):
+        res = self.spawn_ingame()
+        # Duplicate round-end lines for the same round must not double-send.
+        self.round_ended(res, 3)
+        self.round_ended(res, 3)
+
+        self.at(res, 1000.0)
+        self.assertTrue(res.bot._surrender_round5_requested)
+        self.assertEqual(res.bot._surrender_command_due_at, 1000.0 + 3.0)
+        self.assertEqual(res.keyboard.events, [])
+
+        self.at(res, 1002.9)
+        self.assertEqual(res.keyboard.events, [])
+
+        self.at(res, 1003.0)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff"])
+        self.assertEqual(res.keyboard.writes, ["/ff"])
+        self.assertEqual(res.keyboard.taps, ["enter", "enter"])
+        self.assertEqual(res.keyboard.events, [
+            ("press_and_release", "enter"),
+            ("write", "/ff"),
+            ("press_and_release", "enter"),
+        ])
+        self.assertIsNone(res.bot._surrender_command_due_at)
+        log = self.log_text(res.log_dir)
+        self.assertEqual(log.count("action: SURRENDER REQUEST -> /ff"), 1)
+        self.assertIn("Surrender request sent to team chat (/ff)", log)
+
+        # Later ticks (including duplicate round lines) never resend.
+        self.round_ended(res, 3)
+        self.at(res, 1010.0)
+        self.at(res, 1020.0)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff"])
+        self.assertEqual(res.keyboard.taps, ["enter", "enter"])
+
+    def test_requests_are_delivered_to_unfocused_game_and_focus_is_restored(self):
+        res = self.spawn_ingame()
+        res.focus_helper.foreground = 202  # another app is in front
+        self.round_ended(res, 3)
+        self.at(res, 1000.0)
+        self.at(res, 1003.0)
+
+        self.assertEqual(res.keyboard.chat_messages, ["/ff"])
+        self.assertEqual(
+            res.focus_helper.switches(),
+            [("focus_window", 101), ("restore_window", 202)],
+        )
+        self.assertEqual(res.focus_helper.foreground, 202)
+
+        # Auto-F5 uses the same focus switch / restore behavior.
+        res.focus_helper.calls.clear()
+        self.vote_request(res)
+        self.vote_bindings(res, 1)
+        self.at(res, 1004.0)
+        self.assertEqual(res.keyboard.taps, ["enter", "enter", "f5"])
+        self.assertEqual(
+            res.focus_helper.switches(),
+            [("focus_window", 101), ("restore_window", 202)],
+        )
+        self.assertEqual(res.focus_helper.foreground, 202)
+
+    def test_surrender_request_skipped_when_game_focus_cannot_be_gained(self):
+        res = self.spawn_ingame()
+        res.focus_helper.foreground = 202
+        res.focus_helper.focus_fails = True
+        self.round_ended(res, 3)
+        self.at(res, 1000.0)
+        self.at(res, 1003.0)
+
+        self.assertEqual(res.keyboard.events, [])
+        self.assertEqual(res.focus_helper.foreground, 202)
+        self.assertIn(
+            "Surrender request skipped - could not focus VALORANT",
+            self.log_text(res.log_dir),
+        )
+        self.assertNotIn("action: SURRENDER REQUEST", self.log_text(res.log_dir))
+
+        self.vote_request(res)
+        self.vote_bindings(res, 1)
+        self.at(res, 1004.0)
+        self.assertEqual(res.keyboard.events, [])
+        self.assertIn(
+            "Surrender vote skipped - could not focus VALORANT",
+            self.log_text(res.log_dir),
+        )
+
+    def test_turning_setting_off_cancels_pending_request_and_skips_vote(self):
+        res = self.spawn_ingame()
+        self.round_ended(res, 3)
+        self.at(res, 1000.0)
+        res.store.update({"auto_surrender": False})
+
+        self.at(res, 1003.0)
+        self.assertIsNone(res.bot._surrender_command_due_at)
+        self.assertEqual(res.keyboard.events, [])
+
+        self.vote_request(res)
+        self.vote_bindings(res, 1)
+        self.at(res, 1004.0)
+        self.assertEqual(res.keyboard.taps, [])
+
+        # Re-enabling during the same prompt does not press F5 either, since
+        # that binding-enable event was already consumed while disabled.
+        res.store.update({"auto_surrender": True})
+        self.vote_bindings(res, 1)
+        self.at(res, 1005.0)
+        self.assertEqual(res.keyboard.taps, [])
+
+        # The next surrender prompt still triggers F5.
+        self.vote_bindings(res, 0)
+        self.at(res, 1006.0)
+        self.vote_request(res)
+        self.vote_bindings(res, 1)
+        self.at(res, 1007.0)
+        self.assertEqual(res.keyboard.taps, ["f5"])
+
+    # ── automatic F5 votes ─────────────────────────────────────────────────
+    def test_auto_presses_f5_when_surrender_vote_prompt_opens(self):
+        res = self.spawn_ingame()
+        self.vote_request(res)
+        self.vote_request(res)  # the game can log the request twice in a row
+        self.at(res, 1000.0)
+        self.assertEqual(res.keyboard.taps, [])
+
+        self.vote_bindings(res, 1)
+        self.at(res, 1000.6)
+        self.assertEqual(res.keyboard.taps, ["f5"])
+        log = self.log_text(res.log_dir)
+        self.assertEqual(log.count("action: SURRENDER VOTE -> F5"), 1)
+        self.assertIn("Surrender vote prompt detected - pressed F5 (yes)", log)
+
+        # Re-emitting bindings-enabled for the same prompt does not re-vote.
+        self.vote_bindings(res, 1)
+        self.at(res, 1001.0)
+        self.assertEqual(res.keyboard.taps, ["f5"])
+
+        # Bindings disabled closes the prompt.
+        self.vote_bindings(res, 0)
+        self.at(res, 1002.0)
+        self.assertEqual(res.keyboard.taps, ["f5"])
+
+        # A later surrender vote prompt is voted on again.
+        self.vote_request(res)
+        self.vote_bindings(res, 1)
+        self.at(res, 1100.0)
+        self.assertEqual(res.keyboard.taps, ["f5", "f5"])
+
+    def test_f5_ignored_for_non_surrender_votes_and_without_prompt(self):
+        res = self.spawn_ingame()
+
+        # Bindings enabled without any vote request (non-surrender votes may
+        # not log a request line we recognize) must never press F5.
+        self.vote_bindings(res, 1)
+        self.at(res, 1000.0)
+        self.vote_bindings(res, 0)
+        self.at(res, 1001.0)
+
+        # Overtime / other vote prompts must not trigger F5.
+        self.vote_request(res, "OvertimeVote_C")
+        self.vote_bindings(res, 1)
+        self.at(res, 1002.0)
+        self.vote_bindings(res, 0)
+        self.at(res, 1003.0)
+
+        # A surrender offer superseded by another vote request is discarded.
+        self.vote_request(res, "SurrenderVote_C")
+        self.vote_request(res, "TeamVote_C")
+        self.vote_bindings(res, 1)
+        self.at(res, 1004.0)
+        self.vote_bindings(res, 0)
+        self.at(res, 1005.0)
+
+        self.assertEqual(res.keyboard.taps, [])
+        self.assertNotIn("SURRENDER VOTE", self.log_text(res.log_dir))
+
+        # Sanity check: a real surrender prompt still gets F5.
+        self.vote_request(res, "SurrenderVote_C")
+        self.vote_bindings(res, 1)
+        self.at(res, 1006.0)
+        self.assertEqual(res.keyboard.taps, ["f5"])
+
+    # ── match flow / second-half retry ─────────────────────────────────────
+    def test_failed_round5_vote_retries_at_second_half_start(self):
+        res = self.spawn_ingame()
+        self.round_ended(res, 0)
+        self.at(res, 1000.0)
+        self.round_ended(res, 3)
+        self.at(res, 1000.0)
+        self.at(res, 1003.0)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff"])
+
+        # Round-5 vote opens, F5 is pressed, but the vote fails.
+        self.vote_request(res, "SurrenderVote_C")
+        self.at(res, 1004.0)
+        self.vote_bindings(res, 1)
+        self.at(res, 1004.6)
+        self.vote_bindings(res, 0)
+        self.at(res, 1005.0)
+        self.round_ended(res, 4)
+        self.round_ended(res, 5)
+        self.at(res, 1006.0)
+        self.assertEqual(res.keyboard.taps, ["enter", "enter", "f5"])
+        self.assertEqual(res.keyboard.chat_messages, ["/ff"])
+
+        # No new request until the second half starts (round 12 ended).
+        self.round_ended(res, 11)
+        self.at(res, 1010.0)
+        self.assertTrue(res.bot._surrender_next_half_requested)
+        self.assertEqual(res.bot._surrender_command_due_at, 1013.0)
+        self.at(res, 1012.9)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff"])
+        self.at(res, 1013.0)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff", "/ff"])
+
+        # The second-half surrender vote gets F5 and passes.
+        self.vote_request(res, "SurrenderVote_C")
+        self.at(res, 1014.0)
+        self.vote_bindings(res, 1)
+        self.at(res, 1014.6)
+        self.assertEqual(
+            res.keyboard.taps,
+            ["enter", "enter", "f5", "enter", "enter", "f5"],
+        )
+        self.vote_bindings(res, 0)
+        self.append_game_log(res, MATCH_ENDED_LINE.format(state="Surrendered"))
+        self.at(res, 1020.0)
+        self.assertTrue(res.bot._surrender_match_ended)
+
+        # Nothing else is sent after the match has ended.
+        self.round_ended(res, 12)
+        self.at(res, 1021.0)
+        self.vote_request(res, "SurrenderVote_C")
+        self.vote_bindings(res, 1)
+        self.at(res, 1022.0)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff", "/ff"])
+        self.assertEqual(
+            res.keyboard.taps,
+            ["enter", "enter", "f5", "enter", "enter", "f5"],
+        )
+        log = self.log_text(res.log_dir)
+        self.assertEqual(log.count("action: SURRENDER REQUEST -> /ff"), 2)
+        self.assertEqual(log.count("action: SURRENDER VOTE -> F5"), 2)
+
+    def test_no_second_half_request_after_surrender_or_without_round5(self):
+        res = self.spawn_ingame()
+        self.round_ended(res, 0)
+        self.round_ended(res, 3)
+        self.at(res, 1000.0)
+        self.at(res, 1003.0)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff"])
+
+        # Round-5 vote passes immediately: match ends, so no second-half /ff.
+        self.vote_request(res, "SurrenderVote_C")
+        self.vote_bindings(res, 1)
+        self.at(res, 1004.0)
+        self.append_game_log(res, MATCH_ENDED_LINE.format(state="Surrendered"))
+        self.round_ended(res, 4)
+        self.round_ended(res, 11)
+        self.at(res, 1005.0)
+        self.at(res, 1010.0)
+        self.at(res, 1020.0)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff"])
+        self.assertEqual(res.keyboard.taps, ["enter", "enter", "f5"])
+        self.assertFalse(res.bot._surrender_next_half_requested)
+
+        # A bot that only starts watching mid-match (first line is '11') does
+        # not slash-command /ff at the second half.
+        res2 = self.spawn_ingame()
+        self.round_ended(res2, 11)
+        self.at(res2, 1000.0)
+        self.at(res2, 1010.0)
+        self.assertEqual(res2.keyboard.events, [])
+
+        # A stale round-5 line after '11' is ignored.
+        self.round_ended(res2, 3)
+        self.at(res2, 1011.0)
+        self.at(res2, 1020.0)
+        self.assertEqual(res2.keyboard.events, [])
+
+    def test_round_zero_line_resets_state_for_next_match(self):
+        res = self.spawn_ingame()
+        self.round_ended(res, 0)
+        self.round_ended(res, 3)
+        self.at(res, 1000.0)
+        self.at(res, 1003.0)
+        self.append_game_log(res, MATCH_ENDED_LINE.format(state="Completed"))
+        self.at(res, 1004.0)
+        self.round_ended(res, 11)
+        self.at(res, 1005.0)
+        self.at(res, 1015.0)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff"])
+
+        # Next match's round 1 ends ('0'), then round 5 starts ('3').
+        self.round_ended(res, 0)
+        self.at(res, 1020.0)
+        self.assertFalse(res.bot._surrender_match_ended)
+        self.round_ended(res, 3)
+        self.at(res, 1020.0)
+        self.at(res, 1023.0)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff", "/ff"])
+        self.assertEqual(
+            self.log_text(res.log_dir).count("action: SURRENDER REQUEST -> /ff"), 2
+        )
+
+    def test_no_surrender_actions_outside_live_match(self):
+        res = self.spawn(auto_surrender=True)
+        # Lobby: round-5 line is ignored and nothing is sent.
+        self.assertEqual(res.bot._effective_state, "STARTING")
+        self.round_ended(res, 3)
+        self.at(res, 1000.0)
+        self.at(res, 1010.0)
+        self.assertEqual(res.keyboard.events, [])
+
+        # Menus with a live-looking vote prompt: F5 is not pressed.
+        res.client.presence = menus_presence()
+        res.bot._poll_state(self.clock.now)
+        self.assertEqual(res.bot._effective_state, "MENUS")
+        self.round_ended(res, 11)
+        self.vote_request(res, "SurrenderVote_C")
+        self.vote_bindings(res, 1)
+        self.at(res, 1011.0)
+        self.assertEqual(res.keyboard.events, [])
+
+        # Losing the live match state cancels a pending /ff before it is due.
+        res.client.presence = ingame_presence()
+        res.client.core_match_id = MATCH_ID
+        res.bot._poll_state(self.clock.now)
+        self.assertEqual(res.bot._effective_state, "INGAME")
+        self.round_ended(res, 3)
+        self.at(res, 1020.0)
+        self.assertTrue(res.bot._surrender_command_due_at is not None)
+        res.client.presence = menus_presence()
+        res.bot._poll_state(self.clock.now)
+        self.assertEqual(res.bot._effective_state, "MENUS")
+        self.at(res, 1030.0)
+        self.assertEqual(res.keyboard.events, [])
+
+    def test_full_tick_flow_sends_ff_and_presses_f5(self):
+        res = self.spawn_ingame()
+        bot = res.bot
+        self.round_ended(res, 3)
+
+        # The first tick reads the new log line at t=1001 and schedules /ff
+        # for t=1004 (3 seconds later).
+        for _ in range(3):
+            self.clock.advance(1.0)
+            bot._tick(self.clock.now)
+        self.assertEqual(res.keyboard.chat_messages, [])
+
+        self.clock.advance(1.0)  # t = 1001 + 3
+        bot._tick(self.clock.now)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff"])
+        self.assertEqual(bot._effective_state, "INGAME")
+
+        self.vote_request(res, "SurrenderVote_C")
+        self.vote_bindings(res, 1)
+        self.clock.advance(1.0)
+        bot._tick(self.clock.now)
+        self.assertEqual(res.keyboard.taps, ["enter", "enter", "f5"])
+        # Anti-AFK movement continues alongside surrender handling.
+        self.assertGreater(bot._action_count, 0)
+        self.assertIn("press", [kind for kind, _ in res.keyboard.events])
+
+    # ── log tail robustness ────────────────────────────────────────────────
+    def test_existing_log_content_is_ignored_then_new_lines_are_read(self):
+        path = self.tmp_path / "preexisting.log"
+        path.write_text(
+            "\n".join(
+                [
+                    ROUND_ENDED_LINE.format(index=3),
+                    VOTE_REQUEST_LINE.format(vote_type="SurrenderVote_C"),
+                    VOTE_BINDINGS_LINE.format(value=1),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        res = self.spawn_ingame(game_log_path=path)
+        self.at(res, 1000.0)
+        self.at(res, 1010.0)
+        self.assertEqual(res.keyboard.events, [])
+
+        self.append_game_log(path, ROUND_ENDED_LINE.format(index=3))
+        self.at(res, 1020.0)
+        self.at(res, 1023.0)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff"])
+
+    def test_partial_log_line_is_buffered_until_newline(self):
+        res = self.spawn_ingame()
+        path = res.game_log_path
+        with open(path, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(ROUND_ENDED_LINE.format(index=3))  # no newline yet
+        self.at(res, 1000.0)
+        self.assertFalse(res.bot._surrender_round5_requested)
+
+        with open(path, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write("\n")
+        self.at(res, 1001.0)
+        self.assertTrue(res.bot._surrender_round5_requested)
+        self.assertEqual(res.bot._surrender_command_due_at, 1004.0)
+        self.at(res, 1004.0)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff"])
+
+    def test_log_rotation_resets_offset_and_match_state(self):
+        res = self.spawn_ingame()
+        self.round_ended(res, 0)
+        self.round_ended(res, 3)
+        self.at(res, 1000.0)
+        self.at(res, 1003.0)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff"])
+
+        # VALORANT restarts and writes a fresh, shorter ShooterGame.log.
+        path = res.game_log_path
+        path.unlink()
+        path.write_text(
+            ROUND_ENDED_LINE.format(index=3) + "\n", encoding="utf-8"
+        )
+        self.at(res, 1010.0)
+        self.assertTrue(res.bot._surrender_round5_requested)
+        self.assertEqual(res.bot._surrender_command_due_at, 1013.0)
+        self.at(res, 1013.0)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff", "/ff"])
+
+    def test_missing_game_log_is_harmless_and_new_file_is_tailed(self):
+        path = self.tmp_path / "created-later.log"
+        res = self.spawn_ingame(game_log_path=path)
+        self.at(res, 1000.0)  # file does not exist yet
+        self.assertFalse(res.bot._surrender_round5_requested)
+
+        # The game creates the log after the bot started; new lines are read.
+        self.append_game_log(path, ROUND_ENDED_LINE.format(index=2))
+        self.append_game_log(path, ROUND_ENDED_LINE.format(index=3))
+        self.at(res, 1010.0)
+        self.at(res, 1013.0)
+        self.assertEqual(res.keyboard.chat_messages, ["/ff"])
+
+    def test_missing_keyboard_reports_surrender_errors_without_raising(self):
+        res = self.spawn_ingame(keyboard_module=None)
+        self.round_ended(res, 3)
+        self.at(res, 1000.0)
+        self.at(res, 1003.0)
+        self.vote_request(res, "SurrenderVote_C")
+        self.vote_bindings(res, 1)
+        self.at(res, 1004.0)
+
+        log = self.log_text(res.log_dir)
+        self.assertIn("Surrender request failed:", log)
+        self.assertIn("the 'keyboard' package is not available", log)
+        self.assertIn("Surrender vote failed:", log)
+        self.assertNotIn("action: SURRENDER REQUEST", log)
+        self.assertNotIn("action: SURRENDER VOTE", log)
 
 
 if __name__ == "__main__":

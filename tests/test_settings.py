@@ -24,7 +24,7 @@ from settings import (  # noqa: E402
 class SettingsValidationTests(unittest.TestCase):
     def test_defaults(self):
         self.assertEqual(
-            DEFAULT_SETTINGS, {"auto_requeue": False, "auto_lock_agent": True, "preferred_agent_id": None}
+            DEFAULT_SETTINGS, {"auto_requeue": False, "auto_lock_agent": True, "auto_surrender": False, "preferred_agent_id": None}
         )
 
     def test_validate_accepts_known_booleans(self):
@@ -45,9 +45,16 @@ class SettingsValidationTests(unittest.TestCase):
         self.assertIn("nope", str(ctx.exception))
 
     def test_validate_rejects_non_boolean_values(self):
-        for value in (1, 0, "true", None, [], {}):
-            with self.assertRaises(SettingsError):
-                validate_updates({"auto_lock_agent": value})
+        for key in ("auto_lock_agent", "auto_requeue", "auto_surrender"):
+            for value in (1, 0, "true", None, [], {}):
+                with self.assertRaises(SettingsError):
+                    validate_updates({key: value})
+
+    def test_auto_surrender_is_opt_in(self):
+        self.assertFalse(DEFAULT_SETTINGS["auto_surrender"])
+        self.assertEqual(
+            validate_updates({"auto_surrender": True}), {"auto_surrender": True}
+        )
 
 
 
@@ -88,11 +95,11 @@ class SettingsStoreTests(unittest.TestCase):
     def test_update_persists_and_reloads(self):
         store = SettingsStore(self.path)
         saved = store.update({"auto_requeue": True})
-        self.assertEqual(saved, {"auto_requeue": True, "auto_lock_agent": True, "preferred_agent_id": None})
+        self.assertEqual(saved, {"auto_requeue": True, "auto_lock_agent": True, "auto_surrender": False, "preferred_agent_id": None})
         self.assertEqual(store.snapshot(), saved)
 
         raw = json.loads(self.path.read_text(encoding="utf-8"))
-        self.assertEqual(raw, {"auto_requeue": True, "auto_lock_agent": True, "preferred_agent_id": None})
+        self.assertEqual(raw, {"auto_requeue": True, "auto_lock_agent": True, "auto_surrender": False, "preferred_agent_id": None})
 
         reloaded = SettingsStore(self.path)
         self.assertEqual(reloaded.snapshot(), saved)
@@ -103,7 +110,7 @@ class SettingsStoreTests(unittest.TestCase):
         store.update({"auto_requeue": True})
         store.update({"auto_lock_agent": False})
         self.assertEqual(
-            store.snapshot(), {"auto_requeue": True, "auto_lock_agent": False, "preferred_agent_id": None}
+            store.snapshot(), {"auto_requeue": True, "auto_lock_agent": False, "auto_surrender": False, "preferred_agent_id": None}
         )
 
     def test_failed_validation_does_not_change_state_or_file(self):
@@ -117,7 +124,7 @@ class SettingsStoreTests(unittest.TestCase):
         before = self.path.read_text(encoding="utf-8")
         with self.assertRaises(SettingsError):
             store.update({"auto_requeue": False, "unknown": True})
-        self.assertEqual(store.snapshot(), {"auto_requeue": True, "auto_lock_agent": True, "preferred_agent_id": None})
+        self.assertEqual(store.snapshot(), {"auto_requeue": True, "auto_lock_agent": True, "auto_surrender": False, "preferred_agent_id": None})
         self.assertEqual(self.path.read_text(encoding="utf-8"), before)
 
     def test_snapshot_is_a_copy(self):
@@ -148,7 +155,7 @@ class SettingsStoreTests(unittest.TestCase):
         )
         store = SettingsStore(self.path)
         self.assertEqual(
-            store.snapshot(), {"auto_requeue": False, "auto_lock_agent": False, "preferred_agent_id": None}
+            store.snapshot(), {"auto_requeue": False, "auto_lock_agent": False, "auto_surrender": False, "preferred_agent_id": None}
         )
         self.assertIn("auto_requeue", store.load_error)
 
@@ -157,7 +164,7 @@ class SettingsStoreTests(unittest.TestCase):
         self.path.write_text(json.dumps({"auto_requeue": True}), encoding="utf-8")
         store = SettingsStore(self.path)
         self.assertEqual(
-            store.snapshot(), {"auto_requeue": True, "auto_lock_agent": True, "preferred_agent_id": None}
+            store.snapshot(), {"auto_requeue": True, "auto_lock_agent": True, "auto_surrender": False, "preferred_agent_id": None}
         )
         self.assertIsNone(store.load_error)
 
@@ -168,7 +175,7 @@ class SettingsStoreTests(unittest.TestCase):
         store.update({"auto_requeue": True})
         reloaded = SettingsStore(self.path)
         self.assertEqual(
-            reloaded.snapshot(), {"auto_requeue": True, "auto_lock_agent": True, "preferred_agent_id": None}
+            reloaded.snapshot(), {"auto_requeue": True, "auto_lock_agent": True, "auto_surrender": False, "preferred_agent_id": None}
         )
         self.assertIsNone(reloaded.load_error)
 
@@ -229,6 +236,22 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(path.parent.name, "valoguard")
 
 
+
+    def test_auto_surrender_persists_and_old_files_default_off(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(
+            json.dumps(
+                {"auto_requeue": False, "auto_lock_agent": True, "preferred_agent_id": None}
+            ),
+            encoding="utf-8",
+        )
+        old_store = SettingsStore(self.path)
+        self.assertFalse(old_store.snapshot()["auto_surrender"])
+        saved = old_store.update({"auto_surrender": True})
+        self.assertTrue(saved["auto_surrender"])
+        reloaded = SettingsStore(self.path)
+        self.assertTrue(reloaded.snapshot()["auto_surrender"])
+        self.assertIsNone(reloaded.load_error)
 
     def test_preferred_agent_id_persists_and_clears(self):
         jett = "add6443a-41bd-e414-f6ad-e58d267f4e95"

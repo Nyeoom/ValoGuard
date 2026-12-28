@@ -16,14 +16,18 @@ _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
 
-_BOOL_KEYS = frozenset({"auto_requeue", "auto_lock_agent"})
+_BOOL_KEYS = frozenset({"auto_requeue", "auto_lock_agent", "auto_surrender"})
 
 # Auto-requeue is opt-in because unwanted re-queues lead to agent-select dodges.
 # Auto-locking is on by default so a manually started queue does not dodge either.
 # preferred_agent_id=None locks a random owned agent; a UUID targets that agent.
+# Auto-surrender is opt-in: it sends /ff at the start of round 5, votes yes
+# (F5) on surrender votes, and retries at the start of the second half if the
+# round-5 vote did not pass.
 DEFAULT_SETTINGS = {
     "auto_requeue": False,
     "auto_lock_agent": True,
+    "auto_surrender": False,
     "preferred_agent_id": None,
 }
 

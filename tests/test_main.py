@@ -1,5 +1,6 @@
 """Tests for the ValoGuard API bridge (src/main.py)."""
 
+import os
 import sys
 import tempfile
 import unittest
@@ -110,6 +111,7 @@ class MainApiTests(unittest.TestCase):
             {
                 "auto_requeue": True,
                 "auto_lock_agent": False,
+                "auto_surrender": False,
                 "preferred_agent_id": None,
             },
         )
@@ -119,9 +121,19 @@ class MainApiTests(unittest.TestCase):
             {
                 "auto_requeue": True,
                 "auto_lock_agent": False,
+                "auto_surrender": False,
                 "preferred_agent_id": None,
             },
         )
+
+    def test_save_settings_auto_surrender(self):
+        api = main.Api(store=self.make_store())
+        result = api.save_settings({"auto_surrender": True})
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["settings"]["auto_surrender"])
+        bad = api.save_settings({"auto_surrender": "yes"})
+        self.assertFalse(bad["ok"])
+        self.assertIn("auto_surrender", bad["error"])
 
     def test_save_settings_validation_error_returns_message(self):
         api = main.Api(store=self.make_store())
@@ -266,7 +278,7 @@ class MainApiTests(unittest.TestCase):
         self.assertIsInstance(main.bot, ValoGuardBot)
         self.assertIsInstance(main.settings_store, SettingsStore)
         self.assertEqual(main.WINDOW_WIDTH, 450)
-        self.assertEqual(main.WINDOW_HEIGHT, 360)
+        self.assertGreaterEqual(main.WINDOW_HEIGHT, 400)
         self.assertIn("icon.ico", main._icon)
         # Module bot uses the module store.
         self.assertIs(main.bot.settings, main.settings_store)
@@ -295,6 +307,26 @@ class MainApiTests(unittest.TestCase):
         with mock.patch.object(main.bot, "stop") as stop_mock:
             main._on_closed()
         stop_mock.assert_called_once_with(wait=True, timeout=2.0)
+
+    # ── single instance guard ───────────────────────────────────────────────
+    @unittest.skipUnless(os.name == "nt", "Windows named mutex")
+    def test_acquire_single_instance_blocks_second_owner(self):
+        name = f"Local\\ValoGuardTest-{id(self)}"
+        first = main.acquire_single_instance(name)
+        self.assertTrue(first)
+        try:
+            second = main.acquire_single_instance(name)
+            self.assertIsNone(second)
+        finally:
+            main.release_single_instance(first)
+        # After release a new instance can start.
+        third = main.acquire_single_instance(name)
+        self.assertTrue(third)
+        main.release_single_instance(third)
+
+    def test_release_single_instance_ignores_plain_sentinels(self):
+        main.release_single_instance(None)
+        main.release_single_instance(True)
 
 
 if __name__ == "__main__":

@@ -31,13 +31,16 @@ Never get AFK penalties again by using ValoGuard, the best anti-AFK optimized fo
 
 - [x] Valorant-themed native GUI (frameless, non-resizable)
 - [x] Real-time session timer and action counter
+- [x] Continuous anti-AFK movement, even while VALORANT is in the background or minimized
 - [x] Auto-requeue toggle (continue queuing after current match ends)
 - [x] Agent auto-lock (choose a specific agent to lock, or random owned agent, with automatic fallback if taken/unowned)
-- [x] Alt-tab pause (stops movement keys when the game loses focus)
+- [x] Optional round-5 surrender (sends `/ff` at round 5, votes yes with F5, retries at the second half if the vote fails)
+- [x] Single-instance guard (prevents two copies of ValoGuard from running at once)
 - [x] Tested in all game modes
 - [x] No ban or penalties
 - [x] Easy to use — no CLI required
 - [x] Settings persisted atomically in `%APPDATA%\ValoGuard\settings.json` (fallback `~/.config/valoguard/settings.json`)
+- [x] Logs written to `%LOCALAPPDATA%\ValoGuard\logs\log.txt` (fallback `%APPDATA%`, then `~/.config/valoguard/logs`)
 
 ## Settings
 
@@ -48,16 +51,20 @@ The settings menu (gear icon) lets you configure:
 | **Auto-requeue** | `false` | Choose whether the bot continues queuing after the current match ends. Enabled only when the bot was INGAME at match end. |
 | **Agent Lock** | `true` | Automatically lock an agent during agent select so the match doesn't dodge. |
 | **Target Agent** | `null` (Random) | Pick a specific agent to lock first, or leave on **Random (Any Owned)**. If your chosen agent is already taken or not owned, ValoGuard automatically falls back to a random available owned agent. |
+| **Round‑5 Surrender** | `false` | Opt-in. Send `/ff` to team chat at the start of round 5, automatically press **F5** (yes) whenever a surrender vote opens, and retry `/ff` at the start of the second half if the round-5 vote did not pass. |
 
-Settings are saved atomically at `%APPDATA%\ValoGuard\settings.json` (fallback `~/.config/valoguard/settings.json` on Linux/macOS). The file contains:
+Each setting shows an explicit **ON/OFF** label next to its switch. Settings are saved atomically at `%APPDATA%\ValoGuard\settings.json` (fallback `~/.config/valoguard/settings.json` on Linux/macOS). The file contains:
 
 ```json
 {
   "auto_requeue": false,
   "auto_lock_agent": true,
+  "auto_surrender": false,
   "preferred_agent_id": null
 }
 ```
+
+Existing settings files that predate `auto_surrender` load with it set to `false`.
 
 ## How each feature works
 
@@ -70,28 +77,44 @@ Settings are saved atomically at `%APPDATA%\ValoGuard\settings.json` (fallback `
   - Never from idle lobby at startup
   - Never after an agent-select dodge
   - Disabling cancels any pending requeue
+- **Robustness**:
+  - While still on the post-game screen, retries every 6 seconds until the lobby is reached; transient HTTP errors such as 403/429 are retried, while definitive answers (not party leader, no party, queue unavailable) stop immediately.
+  - Queue/join responses with empty or partial 2xx bodies are treated as successful instead of being misreported as failures.
 
-### Random agent lock
+### Agent lock
 
 - **Disabled**: No locking occurs.
-- **Enabled**: Randomly selects an owned agent (excluding teammates' selected/locked agents), then calls `select/{agentId}` → `lock/{agentId}`. If all owned agents are taken, it waits until one frees up (up to 6 attempts). If all attempts fail, it continues waiting until the pick phase ends.
-- **Safety**: Self-selected agents are allowed to be locked. The lock is only applied during the agent select phase.
+- **Enabled**: During agent select it picks an owned agent that no teammate has selected or locked, then calls `select/{agentId}` → `lock/{agentId}`.
+  - The chosen **Target Agent** is tried first. If it is not owned or already taken, the bot logs that and falls back to a random available owned agent.
+  - If all owned agents are taken by teammates, it keeps waiting instead of failing; a teammate can switch picks before locking starts.
+  - Transient errors are retried up to 6 attempts. Permanent errors (for example a 403) show `LOCK FAILED - PICK MANUALLY`.
+- **Safety**: The lock is only applied during the agent select phase.
 
-### Movement keys / alt-tab pause
+### Movement keys / background operation
 
-- Movement keys are only sent while:
-  - The core-game is live (`INGAME` + `_core_live_ok`)
-  - The foreground process is `VALORANT-Win64-Shipping.exe` or unknown
-- Keys are held for 2 seconds, released after 1 second pause.
-- If the game loses focus (`PAUSED - GAME NOT FOCUSED`), all held keys are released immediately.
-- Alt-tab pause works even if the game is not focused; keys resume when focus is regained.
+- Movement keys are only sent while a live match is confirmed through Riot's core-game endpoint (`INGAME` + `_core_live_ok`). Keys are never sent in the lobby, agent select, or post-game screens.
+- Anti-AFK runs continuously even when VALORANT is in the background or minimized. For each synthetic keystroke, ValoGuard briefly activates the VALORANT window, sends the key, and restores the previously focused window immediately.
+- If a VALORANT window exists but cannot be focused, the keystroke is skipped (and logged once) so it never lands in an unrelated application. Anti-AFK resumes automatically once the window can be focused.
+- Keys are held for 2 seconds, released, then followed by a 1 second pause.
+
+### Round-5 surrender
+
+- **Disabled (default)**: No surrender commands are sent and F5 is never pressed automatically.
+- **Enabled**: ValoGuard tails VALORANT's `%LOCALAPPDATA%\VALORANT\Saved\Logs\ShooterGame.log` and:
+  - Sends `/ff` to team chat ~3 seconds after round 4 ends (round 5 begins).
+  - Automatically presses **F5** (yes) whenever a surrender vote prompt opens, including votes started by other players.
+  - Never presses F5 for non-surrender votes (for example overtime `CONTINUE`).
+  - If the round-5 vote did not pass and the match is still running, sends `/ff` again ~3 seconds after round 12 ends (the second half begins).
+  - Stops acting once the match ends, and resets for the next match at round 1 (`OnRoundEnded for round '0'`).
+  - Only acts while a live match is confirmed and the setting is enabled; turning the setting off cancels any pending request.
+- Existing content in `ShooterGame.log` before the bot starts is ignored, and log rotation/truncation is handled automatically.
 
 ## Riot Client / VALORANT requirements
 
 - **Live data** (queue status, matchmaking, agent select) requires:
   - VALORANT running (core-game endpoint)
   - Riot Client running (presence API)
-- **No mutating API calls** are made during testing — only local reads (GET requests) are used.
+- The bot reads local Riot Client data and uses the game's own party/matchmaking and agent-select endpoints when auto-requeue or agent locking is enabled.
 - **Riot API requirements**:
   - `Authorization: Bearer`
   - `X-Riot-Entitlements-JWT`
@@ -100,10 +123,13 @@ Settings are saved atomically at `%APPDATA%\ValoGuard\settings.json` (fallback `
   - `User-Agent: ShooterGame/13 Windows/10.0.19043.1.256.64bit`
 - **Instalock risk**: Using `instalock` (locking an agent before the match starts) may violate Riot's terms of service. The bot only locks agents **after** the matchmaking queue is confirmed.
 
-## Settings file location
+## File locations
 
-- Windows: `%APPDATA%\ValoGuard\settings.json`
-- Linux/macOS: `~/.config/valoguard/settings.json`
+- Settings (Windows): `%APPDATA%\ValoGuard\settings.json`
+- Settings (Linux/macOS): `~/.config/valoguard/settings.json`
+- Logs (Windows): `%LOCALAPPDATA%\ValoGuard\logs\log.txt` (falls back to `%APPDATA%\ValoGuard\logs\log.txt`)
+- Logs (Linux/macOS): `~/.config/valoguard/logs/log.txt`
+- Surrender log watcher (Windows): `%LOCALAPPDATA%\VALORANT\Saved\Logs\ShooterGame.log`
 
 ## Tests
 
@@ -116,10 +142,11 @@ python -m unittest discover -s tests
 The test suite covers:
 
 - Bot state machine (start/stop, lifecycle)
-- Auto-requeue behavior (enabled/disabled, edge cases)
-- Agent lock logic (random selection, waiting, edge cases)
-- Movement gating (focus, core-game, anti-AFK)
-- API bridge (settings, bot control, window events)
+- Auto-requeue behavior (enabled/disabled, retries, empty/partial mutation responses, edge cases)
+- Agent lock logic (preferred agent fallback, random selection, waiting, edge cases)
+- Movement gating and background input delivery (focus switch/restore, core-game liveness, anti-AFK)
+- Round-5 surrender (delayed `/ff`, automatic F5 on surrender votes, second-half retry, log tailing/rotation)
+- API bridge (settings, bot control, window events, single-instance guard)
 - Unit tests for all components
 
 ## Project Structure
@@ -127,8 +154,8 @@ The test suite covers:
 ```
 src/
   main.py          # entry point — pywebview window + API
-  valoguard.py     # bot logic — movement, logging, 80-min auto-stop
-  riot.py          # stdlib Riot client (GET requests only)
+  valoguard.py     # bot logic — movement, focus delivery, surrender, logging, 80-min auto-stop
+  riot.py          # stdlib Riot/VALORANT client (local reads + queue/agent-select actions)
   settings.py      # settings store with atomic file writes
 web/
   index.html       # Valorant-themed UI
@@ -182,8 +209,8 @@ make clean     # removes build artifacts (dist, build, __pycache__)
 ```
 src/
   main.py          # entry point — pywebview window + API
-  valoguard.py     # bot logic — movement, logging, 80-min auto-stop
-  riot.py          # stdlib Riot client (GET requests only)
+  valoguard.py     # bot logic — movement, focus delivery, surrender, logging, 80-min auto-stop
+  riot.py          # stdlib Riot/VALORANT client (local reads + queue/agent-select actions)
   settings.py      # settings store with atomic file writes
 web/
   index.html       # Valorant-themed UI

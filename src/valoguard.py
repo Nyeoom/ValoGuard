@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -26,7 +27,29 @@ from riot import (
 )
 from settings import SettingsStore
 
-LOG_DIR = "log"
+
+def default_log_dir():
+    """Return a writable per-user log directory.
+
+    Frozen builds are often launched with ``C:\\Windows\\System32`` as their
+    working directory, so a relative ``log`` folder is not writable or is
+    scattered between install locations.
+    """
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    if base:
+        return os.path.join(base, "ValoGuard", "logs")
+    return os.path.join(os.path.expanduser("~"), ".config", "valoguard", "logs")
+
+
+def default_game_log_path():
+    """Return the default VALORANT ShooterGame.log path, if available."""
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        return None
+    return os.path.join(local, "VALORANT", "Saved", "Logs", "ShooterGame.log")
+
+
+LOG_DIR = default_log_dir()
 LOG_FILE = os.path.join(LOG_DIR, "log.txt")
 RUN_SECONDS = 4800  # 80 minutes
 MOVE_HOLD_SECONDS = 2
@@ -41,12 +64,27 @@ PREGAME_MAX_LOCK_ATTEMPTS = 6
 LOCK_CANDIDATES_PER_POLL = 3
 
 POSTGAME_REQUEUE_RETRY_SECONDS = 6.0
-POSTGAME_REQUEUE_MAX_ATTEMPTS = 30
 REQUEUE_RETRY_DELAYS = (2.0, 5.0, 10.0, 15.0)
+# HTTP statuses that can clear up on their own right after a match/post-game
+# transition and are therefore retried (with backoff) instead of skipped.
+REQUEUE_RETRYABLE_STATUSES = frozenset({403, 408, 409, 423, 425, 429})
 REQUEUE_MAX_ATTEMPTS = len(REQUEUE_RETRY_DELAYS)
 AUTO_QUEUEING_GRACE_SECONDS = 15.0
 
 GAME_PROCESS_NAME = "valorant-win64-shipping.exe"
+GAME_WINDOW_TITLE = "VALORANT"
+
+# Round-5 surrender: 0-based log round index '3' ends round 4 (round 5 starts)
+# and index '11' ends round 12 (the second half starts at round 13).
+SURRENDER_FIRST_ROUND = 5
+SURRENDER_SECOND_HALF_ROUND = 13
+SURRENDER_SEND_DELAY_SECONDS = 3.0
+SURRENDER_COMMAND = "/ff"
+SURRENDER_VOTE_KEY = "f5"
+
+ROUND_ENDED_RE = re.compile(r"OnRoundEnded for round '(\d+)'")
+VOTE_REQUEST_RE = re.compile(r"Requesting new vote ([A-Za-z0-9_]+)")
+VOTE_BINDINGS_RE = re.compile(r"Setting vote input bindings enabled to ([01])")
 
 MOVE_ACTIONS = [
     ("FORWARD", "w"),
@@ -124,110 +162,249 @@ def move(index):
     return action
 
 
-# ── Foreground window check ──────────────────────────────────────────────────
-def _build_windows_focus_probe():
-    """Create a fast probe returning the foreground process executable name.
+# ── Window focus delivery ────────────────────────────────────────────────────
+class GameWindowFocus:
+    """Briefly activate the VALORANT window so OS-level key events reach it.
 
-    Returns "" when there is no foreground window and None when the process
-    name cannot be determined.
+    Synthetic keyboard input is delivered to whichever window is in the
+    foreground. Anti-AFK and surrender keys must still reach VALORANT while the
+    user is looking at another app, so the game window is focused only for the
+    keystroke and the previously focused window is restored right afterwards.
     """
-    import ctypes
-    from ctypes import wintypes
 
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _FOCUS_WAIT_SECONDS = 0.25
 
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    user32.GetWindowThreadProcessId.argtypes = [
-        wintypes.HWND,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.QueryFullProcessImageNameW.argtypes = [
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.LPWSTR,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
+    def __init__(
+        self,
+        process_name=GAME_PROCESS_NAME,
+        window_title=GAME_WINDOW_TITLE,
+    ):
+        self._process_name = (process_name or "").lower()
+        self._window_title = (window_title or "").upper()
+        self._api = None
+        self._hwnd = None
+        self._enum_proc_type = None
 
-    process_query_limited_information = 0x1000
-
-    def focused_process_name():
+    def _load(self):
+        if self._api is not None:
+            return self._api or None
+        self._api = False
+        if os.name != "nt":
+            return None
         try:
-            hwnd = user32.GetForegroundWindow()
-            if not hwnd:
-                return ""
-            pid = wintypes.DWORD(0)
-            if not user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
-                return None
-            if not pid.value:
-                return ""
-            handle = kernel32.OpenProcess(
-                process_query_limited_information, False, pid.value
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            user32.IsWindow.argtypes = [wintypes.HWND]
+            user32.IsWindow.restype = wintypes.BOOL
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.IsIconic.argtypes = [wintypes.HWND]
+            user32.IsIconic.restype = wintypes.BOOL
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.ShowWindow.restype = wintypes.BOOL
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            user32.SetForegroundWindow.restype = wintypes.BOOL
+            user32.BringWindowToTop.argtypes = [wintypes.HWND]
+            user32.BringWindowToTop.restype = wintypes.BOOL
+            user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+            user32.GetWindowTextLengthW.restype = ctypes.c_int
+            user32.GetWindowTextW.argtypes = [
+                wintypes.HWND,
+                wintypes.LPWSTR,
+                ctypes.c_int,
+            ]
+            user32.GetWindowTextW.restype = ctypes.c_int
+            user32.GetWindowThreadProcessId.argtypes = [
+                wintypes.HWND,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            user32.AttachThreadInput.argtypes = [
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.BOOL,
+            ]
+            user32.AttachThreadInput.restype = wintypes.BOOL
+            self._enum_proc_type = ctypes.WINFUNCTYPE(
+                wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
             )
-            if not handle:
-                return None
-            try:
-                buffer = ctypes.create_unicode_buffer(1024)
-                size = wintypes.DWORD(len(buffer))
-                if not kernel32.QueryFullProcessImageNameW(
-                    handle, 0, buffer, ctypes.byref(size)
-                ):
-                    return None
-                return os.path.basename(buffer.value).lower()
-            finally:
-                kernel32.CloseHandle(handle)
+            user32.EnumWindows.argtypes = [self._enum_proc_type, wintypes.LPARAM]
+            user32.EnumWindows.restype = wintypes.BOOL
+            kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+            kernel32.OpenProcess.argtypes = [
+                wintypes.DWORD,
+                wintypes.BOOL,
+                wintypes.DWORD,
+            ]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.QueryFullProcessImageNameW.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                wintypes.LPWSTR,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
         except Exception:
             return None
+        self._api = (user32, kernel32, wintypes, ctypes)
+        return self._api
 
-    return focused_process_name
-
-
-_focus_probe = None
-_focus_probe_failed = False
-
-
-def _focused_process_name():
-    global _focus_probe, _focus_probe_failed
-    if os.name != "nt":
-        return None
-    if _focus_probe is None and not _focus_probe_failed:
+    def _window_process_name(self, pid):
+        user32, kernel32, wintypes, ctypes = self._api
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ""
         try:
-            _focus_probe = _build_windows_focus_probe()
-        except Exception:
-            _focus_probe_failed = True
+            buffer = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(buffer))
+            if not kernel32.QueryFullProcessImageNameW(
+                handle, 0, buffer, ctypes.byref(size)
+            ):
+                return ""
+            return os.path.basename(buffer.value).lower()
+        finally:
+            kernel32.CloseHandle(handle)
+
+    def _find_window(self):
+        user32, _kernel32, wintypes, ctypes = self._api
+        matches = []
+
+        def callback(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                return True
+            if self._window_process_name(pid.value) != self._process_name:
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            title = ""
+            if length > 0:
+                buffer = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buffer, length + 1)
+                title = buffer.value
+            priority = 0 if title.upper() == self._window_title else 1
+            matches.append((priority, int(hwnd)))
+            return True
+
+        callback_ref = self._enum_proc_type(callback)
+        user32.EnumWindows(callback_ref, 0)
+        if not matches:
             return None
-    if _focus_probe is None:
-        return None
-    return _focus_probe()
+        matches.sort(key=lambda item: item[0])
+        return matches[0][1]
+
+    def find_game_window(self):
+        api = self._load()
+        if not api:
+            return None
+        user32 = api[0]
+        try:
+            if self._hwnd and user32.IsWindow(self._hwnd):
+                return self._hwnd
+            self._hwnd = self._find_window()
+            return self._hwnd
+        except Exception:
+            return None
+
+    def foreground_window(self):
+        api = self._load()
+        if not api:
+            return None
+        try:
+            return int(api[0].GetForegroundWindow() or 0) or None
+        except Exception:
+            return None
+
+    def _foreground_is(self, hwnd):
+        user32 = self._api[0]
+        return int(user32.GetForegroundWindow() or 0) == int(hwnd)
+
+    def _wait_for_foreground(self, hwnd):
+        deadline = time.monotonic() + self._FOCUS_WAIT_SECONDS
+        while True:
+            if self._foreground_is(hwnd):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.015)
+
+    def focus_window(self, hwnd):
+        api = self._load()
+        if not api:
+            return False
+        user32, kernel32, _wintypes, _ctypes = api
+        try:
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            if self._foreground_is(hwnd):
+                return True
+            user32.SetForegroundWindow(hwnd)
+            if self._foreground_is(hwnd):
+                return True
+
+            # Windows can refuse SetForegroundWindow from a background process.
+            # Attaching to the current foreground thread lifts that restriction.
+            previous = user32.GetForegroundWindow()
+            current_tid = kernel32.GetCurrentThreadId()
+            target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+            previous_tid = (
+                user32.GetWindowThreadProcessId(previous, None) if previous else 0
+            )
+            attached = []
+            for tid in (previous_tid, target_tid):
+                if tid and tid != current_tid and tid not in attached:
+                    if user32.AttachThreadInput(current_tid, tid, True):
+                        attached.append(tid)
+            try:
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            finally:
+                for tid in attached:
+                    user32.AttachThreadInput(current_tid, tid, False)
+            if self._foreground_is(hwnd):
+                return True
+            return self._wait_for_foreground(hwnd)
+        except Exception:
+            return False
+
+    def restore_window(self, hwnd):
+        api = self._load()
+        if not api or not hwnd:
+            return False
+        user32 = api[0]
+        try:
+            if not user32.IsWindow(hwnd) or self._foreground_is(hwnd):
+                return False
+            if user32.IsIconic(hwnd):
+                return False
+            user32.SetForegroundWindow(hwnd)
+            return True
+        except Exception:
+            return False
 
 
-def default_focus_checker():
-    """Return True while VALORANT is the foreground window.
-
-    Movement keys are synthesized OS-wide and therefore land in whichever app
-    has focus. If the foreground process cannot be determined we fail open so
-    anti-AFK keeps working; when another app is clearly focused we pause.
-    """
-    name = _focused_process_name()
-    if not name:
-        return name is None
-    return name == GAME_PROCESS_NAME
+_UNSET = object()
 
 
 # ── Bot ──────────────────────────────────────────────────────────────────────
 class ValoGuardBot:
-    """Anti-AFK, auto-requeue and random owned-agent locking state machine.
+    """Anti-AFK, auto-requeue, round-5 surrender and agent-locking state machine.
 
     Movement keys are only sent while a live match is confirmed through Riot's
-    core-game endpoint and the game window is focused. This prevents stray
-    Space/WASD presses from clicking "Play Again" on the post-game screen,
-    typing into other apps, or interfering with agent select.
+    core-game endpoint. They keep running even when VALORANT is in the
+    background: the game window is briefly focused for each synthetic input and
+    the previously focused window is restored right afterwards. This prevents
+    stray Space/WASD presses from clicking "Play Again" on the post-game
+    screen or interfering with agent select.
     """
 
     def __init__(
@@ -240,7 +417,8 @@ class ValoGuardBot:
         clock=None,
         sleeper=None,
         rng=None,
-        focus_checker=None,
+        focus_helper=_UNSET,
+        game_log_path=_UNSET,
     ):
         self.settings = settings if settings is not None else SettingsStore()
         self._client_factory = client_factory or RiotClient
@@ -250,7 +428,12 @@ class ValoGuardBot:
         self._clock = clock or time.monotonic
         self._sleeper = sleeper or time.sleep
         self._rng = rng or random.Random()
-        self._focus_checker = focus_checker or default_focus_checker
+        self._focus_helper = (
+            GameWindowFocus() if focus_helper is _UNSET else focus_helper
+        )
+        self._game_log_path = (
+            default_game_log_path() if game_log_path is _UNSET else game_log_path
+        )
 
         self.running = False
         self._client = None
@@ -380,16 +563,32 @@ class ValoGuardBot:
         self._next_move_at = 0.0
         self._action_count = 0
         self._movement_error_detail = None
-        self._focus_paused = False
+        self._focus_warning_logged = False
+
+        self._game_log_identity = None
+        self._game_log_offset = 0
+        self._game_log_partial = ""
+        self._reset_surrender_state()
 
         self._last_activity = None
         self._offline_log_key = None
         self._unexpected_error_logged = None
         self._next_poll_at = 0.0
 
+    def _reset_surrender_state(self):
+        """Reset per-match surrender tracking (log offset is kept)."""
+        self._surrender_round_index = None
+        self._surrender_match_ended = False
+        self._surrender_round5_requested = False
+        self._surrender_next_half_requested = False
+        self._surrender_command_due_at = None
+        self._surrender_vote_offer = False
+        self._surrender_vote_active = False
+
     def _prepare_run(self):
         self._reset_runtime_state()
         self._client = self._client_factory()
+        self._init_game_log_watch()
 
     # ── logging / UI bridge ──
     def _write_log(self, writer, *args):
@@ -437,6 +636,7 @@ class ValoGuardBot:
 
     # ── main loop tick ──
     def _tick(self, now):
+        self._surrender_tick(now)
         self._movement_tick(now)
         if now >= self._next_poll_at:
             self._poll_state(now)
@@ -489,6 +689,7 @@ class ValoGuardBot:
         self._next_requeue_at = 0.0
         self._requeue_notice = None
         self._auto_queueing_until = 0.0
+        self._reset_surrender_state()
         self._reset_core_tracking()
 
     def _reset_core_tracking(self):
@@ -706,8 +907,6 @@ class ValoGuardBot:
     def _ingame_detail(self):
         if self._movement_error_detail:
             return self._movement_error_detail
-        if self._focus_paused:
-            return "PAUSED - GAME NOT FOCUSED"
         return "ANTI-AFK ACTIVE"
 
     def _on_ingame_presence(self, now, presence, settings):
@@ -892,7 +1091,9 @@ class ValoGuardBot:
             return
         except RiotRequestError as exc:
             permanent = not (
-                exc.transient or self._effective_state == "POSTGAME"
+                exc.transient
+                or self._effective_state == "POSTGAME"
+                or exc.status in REQUEUE_RETRYABLE_STATUSES
             )
             self._handle_requeue_failure(
                 str(exc), now, settings, permanent=permanent, short=None
@@ -974,19 +1175,23 @@ class ValoGuardBot:
         self._requeue_attempts += 1
 
         if self._effective_state == "POSTGAME":
-            if self._requeue_attempts == 1:
-                self._log_status(
-                    f"Auto-requeue attempt on post-game screen failed: {message}"
-                )
-            if self._requeue_attempts >= POSTGAME_REQUEUE_MAX_ATTEMPTS:
-                self._log_status(
-                    f"Auto-requeue failed while on post-game screen: {message}"
-                )
+            if permanent:
+                # A definitive answer (no party, not party leader, queue not
+                # available, ...) will not change while sitting on post-game.
+                self._log_status(f"Auto-requeue skipped/failed: {message}")
                 self._pending_requeue = False
                 self._requeue_attempts = 0
                 self._requeue_notice = short or "REQUEUE FAILED - SEE LOG"
                 self._emit_passive_activity(settings, now=now)
                 return
+            if self._requeue_attempts == 1:
+                self._log_status(
+                    f"Auto-requeue attempt on post-game screen failed: {message}"
+                )
+            # The post-game screen can stay up for as long as the player wants
+            # (or until the party API accepts a queue join again). Keep the
+            # requeue armed and retry until the lobby is reached or the
+            # setting is turned off.
             self._next_requeue_at = now + POSTGAME_REQUEUE_RETRY_SECONDS
             self._emit_passive_activity(settings, now=now)
             return
@@ -1025,7 +1230,6 @@ class ValoGuardBot:
         self._reset_pregame()
         self._begin_new_match_cycle()
         self._effective_state = "OFFLINE"
-        self._focus_paused = False
         log_key = f"{component}:{message}"
         if log_key != self._offline_log_key:
             self._offline_log_key = log_key
@@ -1038,19 +1242,286 @@ class ValoGuardBot:
         else:
             self._emit_activity("WAITING FOR RIOT CLIENT", "OPEN RIOT CLIENT")
 
+    # ── round-5 surrender (ShooterGame.log watcher) ──
+    def _init_game_log_watch(self):
+        """Start tailing ShooterGame.log at its current end.
+
+        Existing content belongs to earlier games or matches and must not
+        trigger a surrender request in the next match.
+        """
+        self._game_log_identity = None
+        self._game_log_offset = 0
+        self._game_log_partial = ""
+        path = self._game_log_path
+        if not path:
+            return
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return
+        self._game_log_identity = self._log_file_identity(stat)
+        self._game_log_offset = stat.st_size
+
+    @staticmethod
+    def _log_file_identity(stat):
+        return (stat.st_dev, stat.st_ino, stat.st_ctime_ns)
+
+    def _read_game_log_lines(self):
+        """Return complete new ShooterGame.log lines since the last call."""
+        path = self._game_log_path
+        if not path:
+            return []
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return []
+        identity = self._log_file_identity(stat)
+        if self._game_log_identity is None:
+            # The game created its log after the bot started; all of it is new.
+            self._game_log_identity = identity
+            self._game_log_offset = 0
+            self._game_log_partial = ""
+            self._reset_surrender_state()
+        elif (
+            identity != self._game_log_identity
+            or stat.st_size < self._game_log_offset
+        ):
+            # The log rotated or was truncated (new game session).
+            self._game_log_identity = identity
+            self._game_log_offset = 0
+            self._game_log_partial = ""
+            self._reset_surrender_state()
+        if stat.st_size <= self._game_log_offset:
+            return []
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(self._game_log_offset)
+                chunk = handle.read(stat.st_size - self._game_log_offset)
+        except OSError:
+            return []
+        if not chunk:
+            return []
+        self._game_log_offset += len(chunk)
+        text = self._game_log_partial + chunk.decode("utf-8", errors="replace")
+        lines = text.split("\n")
+        self._game_log_partial = lines.pop()
+        return [line.rstrip("\r") for line in lines if line.strip()]
+
+    def _surrender_tick(self, now):
+        for line in self._read_game_log_lines():
+            try:
+                self._handle_game_log_line(line, now)
+            except Exception as exc:
+                self._log_unexpected_error(exc)
+        due = self._surrender_command_due_at
+        if due is None or now < due:
+            return
+        self._surrender_command_due_at = None
+        settings = self.settings.snapshot()
+        if (
+            not settings.get("auto_surrender")
+            or not self._movement_allowed()
+            or self._surrender_match_ended
+        ):
+            return
+        self._request_surrender()
+
+    def _handle_game_log_line(self, line, now):
+        if "Match Ended: Completion State:" in line:
+            self._surrender_match_ended = True
+            self._surrender_command_due_at = None
+            self._surrender_vote_offer = False
+            self._surrender_vote_active = False
+            state = line.rsplit("Match Ended: Completion State:", 1)[1].strip()
+            self._log_status(f"VALORANT match ended in game log ({state})")
+            return
+
+        match = ROUND_ENDED_RE.search(line)
+        if match:
+            self._handle_round_ended(int(match.group(1)), now)
+            return
+
+        match = VOTE_REQUEST_RE.search(line)
+        if match:
+            vote_type = match.group(1)
+            if vote_type.lower().startswith("surrender"):
+                self._surrender_vote_offer = True
+            else:
+                # Another vote prompt (for example overtime CONTINUE) is not
+                # a surrender vote and must never trigger an automatic F5.
+                self._surrender_vote_offer = False
+            return
+
+        match = VOTE_BINDINGS_RE.search(line)
+        if match:
+            if match.group(1) == "1":
+                offered = self._surrender_vote_offer
+                self._surrender_vote_offer = False
+                self._surrender_vote_active = offered
+                if offered:
+                    self._auto_vote_surrender()
+            else:
+                self._surrender_vote_offer = False
+                self._surrender_vote_active = False
+
+    def _handle_round_ended(self, index, now):
+        if index == 0:
+            # Round 1 ending is the authoritative start of every new match in
+            # the log; clear any state left over from the previous match.
+            self._reset_surrender_state()
+            self._surrender_round_index = 0
+            return
+        if self._surrender_match_ended:
+            return
+        last = self._surrender_round_index
+        if last is not None and index <= last:
+            return  # stale or duplicate line from an earlier round
+        self._surrender_round_index = index
+        if not self._movement_allowed():
+            return
+        settings = self.settings.snapshot()
+        if not settings.get("auto_surrender"):
+            return
+        if index == SURRENDER_FIRST_ROUND - 2:
+            # '3' means round 4 ended, so round 5 is starting.
+            if not self._surrender_round5_requested:
+                self._surrender_round5_requested = True
+                self._surrender_command_due_at = now + SURRENDER_SEND_DELAY_SECONDS
+        elif index == SURRENDER_SECOND_HALF_ROUND - 2:
+            # '11' means round 12 ended, so the second half (round 13) starts.
+            if (
+                self._surrender_round5_requested
+                and not self._surrender_next_half_requested
+            ):
+                self._surrender_next_half_requested = True
+                self._surrender_command_due_at = now + SURRENDER_SEND_DELAY_SECONDS
+
+    def _request_surrender(self):
+        try:
+            sent = self._send_team_chat(SURRENDER_COMMAND)
+        except Exception as exc:
+            self._log_status(f"Surrender request failed: {exc!r}")
+            return False
+        if sent:
+            self._log_status(f"Surrender request sent to team chat ({SURRENDER_COMMAND})")
+            self._action_log("SURRENDER REQUEST", SURRENDER_COMMAND)
+        else:
+            self._log_status("Surrender request skipped - could not focus VALORANT")
+        return sent
+
+    def _auto_vote_surrender(self):
+        settings = self.settings.snapshot()
+        if not settings.get("auto_surrender"):
+            return False
+        if not self._movement_allowed() or self._surrender_match_ended:
+            return False
+        try:
+            pressed = self._press_and_release(SURRENDER_VOTE_KEY)
+        except Exception as exc:
+            self._log_status(f"Surrender vote failed: {exc!r}")
+            return False
+        if pressed:
+            self._log_status("Surrender vote prompt detected - pressed F5 (yes)")
+            self._action_log("SURRENDER VOTE", "F5")
+        else:
+            self._log_status("Surrender vote skipped - could not focus VALORANT")
+        return pressed
+
     # ── anti-AFK movement ──
     def _movement_allowed(self):
         return self._effective_state == "INGAME" and self._core_live_ok
 
-    def _kb_press(self, key):
+    # ── input delivery (briefly focuses VALORANT when it is in the background) ──
+    def _require_keyboard(self):
         if self._keyboard is None:
             raise RuntimeError("the 'keyboard' package is not available")
-        self._keyboard.press(key)
+        return self._keyboard
+
+    def _focus_game_window(self):
+        """Focus VALORANT for a synthetic input event.
+
+        Returns ``(token, proceed)``. The token is handed to
+        :meth:`_restore_focus_window` afterwards. ``proceed`` is False only when
+        a VALORANT window exists but could not be focused; input is then skipped
+        so keystrokes never land in an unrelated application.
+        """
+        helper = self._focus_helper
+        if helper is None:
+            return None, True
+        try:
+            game_hwnd = helper.find_game_window()
+        except Exception:
+            game_hwnd = None
+        if not game_hwnd:
+            # No game window to switch to (non-Windows or the window could not
+            # be located). Deliver input directly, as earlier versions did.
+            return None, True
+        try:
+            previous = helper.foreground_window()
+            if previous is not None and int(previous) == int(game_hwnd):
+                self._focus_warning_logged = False
+                return None, True
+            if not helper.focus_window(game_hwnd):
+                return None, False
+        except Exception:
+            return None, True
+        self._focus_warning_logged = False
+        return ("restore", previous), True
+
+    def _restore_focus_window(self, token):
+        if token is None:
+            return
+        helper = self._focus_helper
+        if helper is None:
+            return
+        try:
+            helper.restore_window(token[1])
+        except Exception:
+            pass
+
+    def _kb_press(self, key):
+        keyboard_module = self._require_keyboard()
+        token, proceed = self._focus_game_window()
+        if not proceed:
+            return False
+        try:
+            keyboard_module.press(key)
+        finally:
+            self._restore_focus_window(token)
+        return True
 
     def _kb_release(self, key):
-        if self._keyboard is None:
-            raise RuntimeError("the 'keyboard' package is not available")
-        self._keyboard.release(key)
+        keyboard_module = self._require_keyboard()
+        token, _proceed = self._focus_game_window()
+        try:
+            keyboard_module.release(key)
+        finally:
+            self._restore_focus_window(token)
+
+    def _press_and_release(self, key):
+        keyboard_module = self._require_keyboard()
+        token, proceed = self._focus_game_window()
+        if not proceed:
+            return False
+        try:
+            keyboard_module.press_and_release(key)
+        finally:
+            self._restore_focus_window(token)
+        return True
+
+    def _send_team_chat(self, message):
+        keyboard_module = self._require_keyboard()
+        token, proceed = self._focus_game_window()
+        if not proceed:
+            return False
+        try:
+            keyboard_module.press_and_release("enter")
+            self._sleeper(0.2)
+            keyboard_module.write(message)
+            keyboard_module.press_and_release("enter")
+        finally:
+            self._restore_focus_window(token)
+        return True
 
     def _note_movement_error(self, exc):
         if self._movement_error_detail is None:
@@ -1070,34 +1541,34 @@ class ValoGuardBot:
         except Exception as exc:
             self._note_movement_error(exc)
 
-    def _game_focused(self):
-        try:
-            return bool(self._focus_checker())
-        except Exception:
-            return True
-
     def _movement_tick(self, now):
         live = self._movement_allowed()
-        self._focus_paused = live and not self._game_focused()
-        allowed = live and not self._focus_paused
         if live:
             self._emit_activity("IN-GAME", self._ingame_detail())
 
         if self._held_key is not None:
-            if not allowed or now >= self._held_release_at:
+            if not live or now >= self._held_release_at:
                 self._release_held_key()
                 self._next_move_at = now + MOVE_PAUSE_SECONDS
             return
-        if not allowed or now < self._next_move_at:
+        if not live or now < self._next_move_at:
             return
 
         index = self._rng.randrange(len(MOVE_ACTIONS))
         action, key = MOVE_ACTIONS[index]
         try:
-            self._kb_press(key)
+            delivered = self._kb_press(key)
         except Exception as exc:
             self._note_movement_error(exc)
             self._next_move_at = now + MOVE_HOLD_SECONDS
+            return
+        if not delivered:
+            if not self._focus_warning_logged:
+                self._focus_warning_logged = True
+                self._log_status(
+                    "Anti-AFK paused: could not focus the VALORANT window"
+                )
+            self._next_move_at = now + MOVE_PAUSE_SECONDS
             return
 
         self._held_key = key

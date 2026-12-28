@@ -1,12 +1,19 @@
 const DEFAULT_SETTINGS = {
   auto_requeue: false,
   auto_lock_agent: true,
+  auto_surrender: false,
   preferred_agent_id: null,
 };
-const BOOL_SETTING_KEYS = ["auto_requeue", "auto_lock_agent"];
+const BOOL_SETTING_KEYS = ["auto_requeue", "auto_lock_agent", "auto_surrender"];
 const TOGGLE_IDS = {
   auto_requeue: "toggle-requeue",
   auto_lock_agent: "toggle-agent",
+  auto_surrender: "toggle-surrender",
+};
+const STATE_IDS = {
+  auto_requeue: "state-requeue",
+  auto_lock_agent: "state-agent",
+  auto_surrender: "state-surrender",
 };
 
 let startTime = null;
@@ -56,8 +63,10 @@ function getSelectedAgentName() {
 // ── Bot status / activity line ───────────────────────────────────────────────
 function settingsSummary() {
   const requeue = settings.auto_requeue ? "ON" : "OFF";
+  const surrender = settings.auto_surrender ? "ON" : "OFF";
+  const suffix = `SURRENDER ${surrender}`;
   if (!settings.auto_lock_agent) {
-    return `AUTO-REQUEUE ${requeue} · AGENT LOCK OFF`;
+    return `AUTO-REQUEUE ${requeue} · AGENT LOCK OFF · ${suffix}`;
   }
   const agentName = getSelectedAgentName();
   const target = agentName
@@ -65,7 +74,7 @@ function settingsSummary() {
     : settings.preferred_agent_id
       ? "CUSTOM"
       : "RANDOM";
-  return `AUTO-REQUEUE ${requeue} · AGENT LOCK: ${target}`;
+  return `AUTO-REQUEUE ${requeue} · AGENT LOCK: ${target} · ${suffix}`;
 }
 
 function renderActivity() {
@@ -224,10 +233,18 @@ function populateAgentSelect() {
 
 function renderSettings() {
   for (const key of BOOL_SETTING_KEYS) {
+    const enabled = !!settings[key];
     const el = document.getElementById(TOGGLE_IDS[key]);
-    if (!el) continue;
-    el.setAttribute("aria-checked", settings[key] ? "true" : "false");
-    el.disabled = savingSettings;
+    if (el) {
+      el.setAttribute("aria-checked", enabled ? "true" : "false");
+      el.disabled = savingSettings;
+    }
+    const stateEl = document.getElementById(STATE_IDS[key]);
+    if (stateEl) {
+      stateEl.textContent = enabled ? "ON" : "OFF";
+      stateEl.dataset.on = enabled ? "true" : "false";
+      stateEl.dataset.saving = savingSettings ? "true" : "false";
+    }
   }
 
   const select = document.getElementById("select-agent");
