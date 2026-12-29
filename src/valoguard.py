@@ -52,15 +52,22 @@ def default_game_log_path():
 LOG_DIR = default_log_dir()
 LOG_FILE = os.path.join(LOG_DIR, "log.txt")
 RUN_SECONDS = 4800  # 80 minutes
-MOVE_HOLD_SECONDS = 2
-MOVE_PAUSE_SECONDS = 1
+MOVE_HOLD_SECONDS = 2.0
+MOVE_PAUSE_SECONDS = 6.0
+MOVE_PAUSE_JITTER_STEPS = 4  # pause = 6..10 seconds between bursts
+MOVE_ERROR_RETRY_SECONDS = 2.0
+MOVE_FOCUS_RETRY_SECONDS = 2.0
+# Relative mouse counts used to turn the camera before each movement burst so
+# the character never keeps walking into the same wall or spawn barrier.
+MOVE_TURN_MIN_COUNTS = 400
+MOVE_TURN_MAX_COUNTS = 1800
 LISTENER_LOOP_DELAY = 0.2
 
 STATE_POLL_INTERVAL = 1.0
 OFFLINE_RETRY_SECONDS = 3.0
 
 CORE_NOT_FOUND_CONFIRM = 2
-PREGAME_MAX_LOCK_ATTEMPTS = 6
+PREGAME_MAX_LOCK_ATTEMPTS = 20
 LOCK_CANDIDATES_PER_POLL = 3
 
 POSTGAME_REQUEUE_RETRY_SECONDS = 6.0
@@ -86,12 +93,17 @@ ROUND_ENDED_RE = re.compile(r"OnRoundEnded for round '(\d+)'")
 VOTE_REQUEST_RE = re.compile(r"Requesting new vote ([A-Za-z0-9_]+)")
 VOTE_BINDINGS_RE = re.compile(r"Setting vote input bindings enabled to ([01])")
 
+# Every burst is a horizontal movement combo. Pressing jump alone does not
+# move the character, and moving in a single straight line can leave the bot
+# pushing against a wall; the camera is turned before each burst and diagonals
+# slide along walls.
 MOVE_ACTIONS = [
-    ("FORWARD", "w"),
-    ("BACKWARDS", "s"),
-    ("LEFT", "a"),
-    ("RIGHT", "d"),
-    ("UP", "space"),
+    ("FORWARD", ("w",)),
+    ("FORWARD + LEFT", ("w", "a")),
+    ("FORWARD + RIGHT", ("w", "d")),
+    ("BACKWARDS", ("s",)),
+    ("LEFT", ("a",)),
+    ("RIGHT", ("d",)),
 ]
 
 
@@ -132,10 +144,18 @@ def status_logger(text, log_dir=LOG_DIR):
 
 
 # ── Legacy keyboard helpers (kept for compatibility) ─────────────────────────
-def perform_movement(key_to_press):
-    keyboard.press(key_to_press)
-    time.sleep(MOVE_HOLD_SECONDS)
-    keyboard.release(key_to_press)
+def perform_movement(keys):
+    if isinstance(keys, str):
+        keys = (keys,)
+    held = []
+    try:
+        for key in keys:
+            keyboard.press(key)
+            held.append(key)
+        time.sleep(MOVE_HOLD_SECONDS)
+    finally:
+        for key in reversed(held):
+            keyboard.release(key)
     time.sleep(MOVE_PAUSE_SECONDS)
 
 
@@ -155,21 +175,21 @@ def write_to_global(message):
 
 def move(index):
     try:
-        action, key_to_press = MOVE_ACTIONS[index]
+        action, keys = MOVE_ACTIONS[index]
     except IndexError:
         return "ERROR: Index out of range"
-    perform_movement(key_to_press)
+    perform_movement(keys)
     return action
 
 
 # ── Window focus delivery ────────────────────────────────────────────────────
 class GameWindowFocus:
-    """Briefly activate the VALORANT window so OS-level key events reach it.
+    """Activate the VALORANT window so OS-level key/mouse events reach it.
 
-    Synthetic keyboard input is delivered to whichever window is in the
-    foreground. Anti-AFK and surrender keys must still reach VALORANT while the
-    user is looking at another app, so the game window is focused only for the
-    keystroke and the previously focused window is restored right afterwards.
+    Synthetic input is delivered to whichever window is in the foreground.
+    Anti-AFK and surrender input must still reach VALORANT while the user is
+    looking at another app, so the game window is focused before the input and
+    the previously focused window is restored afterwards.
     """
 
     _FOCUS_WAIT_SECONDS = 0.25
@@ -337,40 +357,49 @@ class GameWindowFocus:
                 return False
             time.sleep(0.015)
 
+    def _activate_window(self, hwnd):
+        """Try to make ``hwnd`` foreground, bypassing the foreground lock."""
+        user32, kernel32, _wintypes, _ctypes = self._api
+        if self._foreground_is(hwnd):
+            return True
+        user32.SetForegroundWindow(hwnd)
+        if self._foreground_is(hwnd):
+            return True
+
+        # Windows can refuse SetForegroundWindow from a background process.
+        # Attaching to the current foreground thread lifts that restriction.
+        previous = user32.GetForegroundWindow()
+        current_tid = kernel32.GetCurrentThreadId()
+        target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+        previous_tid = (
+            user32.GetWindowThreadProcessId(previous, None) if previous else 0
+        )
+        attached = []
+        for tid in (previous_tid, target_tid):
+            if tid and tid != current_tid and tid not in attached:
+                if user32.AttachThreadInput(current_tid, tid, True):
+                    attached.append(tid)
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            for tid in attached:
+                user32.AttachThreadInput(current_tid, tid, False)
+        return self._foreground_is(hwnd)
+
     def focus_window(self, hwnd):
         api = self._load()
         if not api:
             return False
-        user32, kernel32, _wintypes, _ctypes = api
+        user32 = api[0]
         try:
+            if not user32.IsWindow(hwnd):
+                return False
             if user32.IsIconic(hwnd):
                 user32.ShowWindow(hwnd, 9)  # SW_RESTORE
             if self._foreground_is(hwnd):
                 return True
-            user32.SetForegroundWindow(hwnd)
-            if self._foreground_is(hwnd):
-                return True
-
-            # Windows can refuse SetForegroundWindow from a background process.
-            # Attaching to the current foreground thread lifts that restriction.
-            previous = user32.GetForegroundWindow()
-            current_tid = kernel32.GetCurrentThreadId()
-            target_tid = user32.GetWindowThreadProcessId(hwnd, None)
-            previous_tid = (
-                user32.GetWindowThreadProcessId(previous, None) if previous else 0
-            )
-            attached = []
-            for tid in (previous_tid, target_tid):
-                if tid and tid != current_tid and tid not in attached:
-                    if user32.AttachThreadInput(current_tid, tid, True):
-                        attached.append(tid)
-            try:
-                user32.BringWindowToTop(hwnd)
-                user32.SetForegroundWindow(hwnd)
-            finally:
-                for tid in attached:
-                    user32.AttachThreadInput(current_tid, tid, False)
-            if self._foreground_is(hwnd):
+            if self._activate_window(hwnd):
                 return True
             return self._wait_for_foreground(hwnd)
         except Exception:
@@ -386,7 +415,52 @@ class GameWindowFocus:
                 return False
             if user32.IsIconic(hwnd):
                 return False
-            user32.SetForegroundWindow(hwnd)
+            if self._activate_window(hwnd):
+                return True
+            return self._wait_for_foreground(hwnd)
+        except Exception:
+            return False
+
+
+class MouseController:
+    """Send relative mouse motion to the foreground window (camera turn)."""
+
+    _MOUSEEVENTF_MOVE = 0x0001
+
+    def __init__(self):
+        self._loaded = False
+        self._mouse_event = None
+
+    def _load(self):
+        if self._loaded:
+            return self._mouse_event
+        self._loaded = True
+        if os.name != "nt":
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.mouse_event.argtypes = [
+                wintypes.DWORD,
+                wintypes.LONG,
+                wintypes.LONG,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+            ]
+            user32.mouse_event.restype = None
+            self._mouse_event = user32.mouse_event
+        except Exception:
+            self._mouse_event = None
+        return self._mouse_event
+
+    def move_relative(self, dx, dy):
+        mouse_event = self._load()
+        if mouse_event is None:
+            return False
+        try:
+            mouse_event(self._MOUSEEVENTF_MOVE, int(dx), int(dy), 0, None)
             return True
         except Exception:
             return False
@@ -399,12 +473,15 @@ _UNSET = object()
 class ValoGuardBot:
     """Anti-AFK, auto-requeue, round-5 surrender and agent-locking state machine.
 
-    Movement keys are only sent while a live match is confirmed through Riot's
-    core-game endpoint. They keep running even when VALORANT is in the
-    background: the game window is briefly focused for each synthetic input and
-    the previously focused window is restored right afterwards. This prevents
-    stray Space/WASD presses from clicking "Play Again" on the post-game
-    screen or interfering with agent select.
+    Movement is only sent while a live match is confirmed (presence ``INGAME``
+    plus Riot's core-game endpoint; transient core-game API errors keep the
+    live state once confirmed). Each anti-AFK burst turns the camera slightly,
+    holds a movement combo for ``MOVE_HOLD_SECONDS``, then pauses for
+    6-10 seconds with jitter. When VALORANT is in the background it stays
+    focused for the entire burst (pressing and releasing a key while
+    unfocused does not move the character), and the previously focused window
+    is restored when the keys are released. This keeps movement real enough
+    to satisfy AFK detection without blocking the user's other apps.
     """
 
     def __init__(
@@ -419,6 +496,7 @@ class ValoGuardBot:
         rng=None,
         focus_helper=_UNSET,
         game_log_path=_UNSET,
+        mouse=_UNSET,
     ):
         self.settings = settings if settings is not None else SettingsStore()
         self._client_factory = client_factory or RiotClient
@@ -431,6 +509,7 @@ class ValoGuardBot:
         self._focus_helper = (
             GameWindowFocus() if focus_helper is _UNSET else focus_helper
         )
+        self._mouse = MouseController() if mouse is _UNSET else mouse
         self._game_log_path = (
             default_game_log_path() if game_log_path is _UNSET else game_log_path
         )
@@ -439,6 +518,7 @@ class ValoGuardBot:
         self._client = None
         self._thread = None
         self._thread_lock = threading.Lock()
+        self._input_lock = threading.RLock()
         self._stop_requested = False
         self._reset_runtime_state()
 
@@ -481,7 +561,7 @@ class ValoGuardBot:
                 thread.join(timeout)
         # Release immediately even when the worker is still blocked in a
         # network call so a movement key is never left held down.
-        self._release_held_key()
+        self._release_held_keys()
 
     # ── lifecycle ──
     def _thread_entry(self):
@@ -501,7 +581,7 @@ class ValoGuardBot:
             js_reset = True
             self._safe_status(f"ValoGuard stopped unexpectedly: {exc!r}")
         finally:
-            self._release_held_key()
+            self._release_held_keys()
             self.running = False
             if js_reset:
                 self._emit_js("stopBot()")
@@ -529,7 +609,7 @@ class ValoGuardBot:
                     break
                 self._sleeper(LISTENER_LOOP_DELAY)
         finally:
-            self._release_held_key()
+            self._release_held_keys()
             if auto_stopped:
                 self._log_status("ValoGuard auto-stopped after 80 minutes")
             self._safe_status("ValoGuard stopped")
@@ -551,6 +631,7 @@ class ValoGuardBot:
         self._core_seen = False
         self._core_not_found = 0
         self._core_live_ok = False
+        self._core_probe_retrying = False
 
         self._pregame_done_match_id = None
         self._pregame_locked_name = None
@@ -558,7 +639,8 @@ class ValoGuardBot:
         self._pregame_attempts = 0
         self._pregame_waiting_for_agent = False
 
-        self._held_key = None
+        self._held_keys = []
+        self._focus_token = None
         self._held_release_at = 0.0
         self._next_move_at = 0.0
         self._action_count = 0
@@ -696,6 +778,7 @@ class ValoGuardBot:
         self._core_seen = False
         self._core_not_found = 0
         self._core_live_ok = False
+        self._core_probe_retrying = False
 
     def _reset_pregame(self):
         self._pregame_done_match_id = None
@@ -907,6 +990,8 @@ class ValoGuardBot:
     def _ingame_detail(self):
         if self._movement_error_detail:
             return self._movement_error_detail
+        if self._core_probe_retrying:
+            return "ANTI-AFK ACTIVE - API RETRYING"
         return "ANTI-AFK ACTIVE"
 
     def _on_ingame_presence(self, now, presence, settings):
@@ -930,6 +1015,7 @@ class ValoGuardBot:
             self._core_seen = True
             self._core_not_found = 0
             self._core_live_ok = True
+            self._core_probe_retrying = False
             self._pending_requeue = False
             self._last_queue_id = presence.queue_id or self._last_queue_id
             self._had_match = True
@@ -940,6 +1026,7 @@ class ValoGuardBot:
             return
 
         if probe_error is None and not core_match_id:
+            self._core_probe_retrying = False
             if self._core_seen:
                 self._core_not_found += 1
                 self._core_live_ok = False
@@ -961,10 +1048,20 @@ class ValoGuardBot:
                 self._emit_activity("WAITING", "CONFIRMING MATCH")
             return
 
-        # Core-game probe failed (network/API error). Stop sending keys until we
-        # can confirm the match is still live, but keep the match state so a
-        # transient failure does not drop tracking.
+        # Core-game probe failed (network/API error).
+        if previous == "INGAME" and self._core_live_ok:
+            # Presence still reports an active match. Do not stop anti-AFK for
+            # a transient Riot API failure: a long API outage while the game
+            # is running would otherwise turn directly into an AFK penalty.
+            self._core_probe_retrying = True
+            self._effective_state = "INGAME"
+            self._emit_activity("IN-GAME", self._ingame_detail())
+            return
+
+        # Not confirmed live (loading, post-game, or already paused while a
+        # 404 is being confirmed): keep keys off until the API recovers.
         self._core_live_ok = False
+        self._core_probe_retrying = False
         if previous == "INGAME":
             self._effective_state = "INGAME"
             self._emit_activity("IN-GAME", "RECONNECTING TO RIOT API")
@@ -1324,7 +1421,7 @@ class ValoGuardBot:
             or self._surrender_match_ended
         ):
             return
-        self._request_surrender()
+        self._request_surrender(now)
 
     def _handle_game_log_line(self, line, now):
         if "Match Ended: Completion State:" in line:
@@ -1359,7 +1456,7 @@ class ValoGuardBot:
                 self._surrender_vote_offer = False
                 self._surrender_vote_active = offered
                 if offered:
-                    self._auto_vote_surrender()
+                    self._auto_vote_surrender(now)
             else:
                 self._surrender_vote_offer = False
                 self._surrender_vote_active = False
@@ -1396,7 +1493,8 @@ class ValoGuardBot:
                 self._surrender_next_half_requested = True
                 self._surrender_command_due_at = now + SURRENDER_SEND_DELAY_SECONDS
 
-    def _request_surrender(self):
+    def _request_surrender(self, now):
+        self._yield_movement_input(now)
         try:
             sent = self._send_team_chat(SURRENDER_COMMAND)
         except Exception as exc:
@@ -1409,12 +1507,13 @@ class ValoGuardBot:
             self._log_status("Surrender request skipped - could not focus VALORANT")
         return sent
 
-    def _auto_vote_surrender(self):
+    def _auto_vote_surrender(self, now):
         settings = self.settings.snapshot()
         if not settings.get("auto_surrender"):
             return False
         if not self._movement_allowed() or self._surrender_match_ended:
             return False
+        self._yield_movement_input(now)
         try:
             pressed = self._press_and_release(SURRENDER_VOTE_KEY)
         except Exception as exc:
@@ -1431,23 +1530,24 @@ class ValoGuardBot:
     def _movement_allowed(self):
         return self._effective_state == "INGAME" and self._core_live_ok
 
-    # ── input delivery (briefly focuses VALORANT when it is in the background) ──
+    # ── input delivery (focuses VALORANT only while input is being sent) ──
     def _require_keyboard(self):
         if self._keyboard is None:
             raise RuntimeError("the 'keyboard' package is not available")
         return self._keyboard
 
     def _focus_game_window(self):
-        """Focus VALORANT for a synthetic input event.
+        """Focus VALORANT for synthetic input.
 
-        Returns ``(token, proceed)``. The token is handed to
+        Returns ``(token, proceed, game_found)``. The token is handed to
         :meth:`_restore_focus_window` afterwards. ``proceed`` is False only when
         a VALORANT window exists but could not be focused; input is then skipped
-        so keystrokes never land in an unrelated application.
+        so keystrokes never land in an unrelated application. ``game_found``
+        tells callers whether relative mouse motion is safe to send.
         """
         helper = self._focus_helper
         if helper is None:
-            return None, True
+            return None, True, False
         try:
             game_hwnd = helper.find_game_window()
         except Exception:
@@ -1455,18 +1555,18 @@ class ValoGuardBot:
         if not game_hwnd:
             # No game window to switch to (non-Windows or the window could not
             # be located). Deliver input directly, as earlier versions did.
-            return None, True
+            return None, True, False
         try:
             previous = helper.foreground_window()
             if previous is not None and int(previous) == int(game_hwnd):
                 self._focus_warning_logged = False
-                return None, True
+                return None, True, True
             if not helper.focus_window(game_hwnd):
-                return None, False
+                return None, False, True
         except Exception:
-            return None, True
+            return None, True, False
         self._focus_warning_logged = False
-        return ("restore", previous), True
+        return ("restore", previous), True, True
 
     def _restore_focus_window(self, token):
         if token is None:
@@ -1479,104 +1579,169 @@ class ValoGuardBot:
         except Exception:
             pass
 
-    def _kb_press(self, key):
-        keyboard_module = self._require_keyboard()
-        token, proceed = self._focus_game_window()
-        if not proceed:
-            return False
-        try:
-            keyboard_module.press(key)
-        finally:
-            self._restore_focus_window(token)
-        return True
-
-    def _kb_release(self, key):
-        keyboard_module = self._require_keyboard()
-        token, _proceed = self._focus_game_window()
-        try:
-            keyboard_module.release(key)
-        finally:
-            self._restore_focus_window(token)
-
     def _press_and_release(self, key):
-        keyboard_module = self._require_keyboard()
-        token, proceed = self._focus_game_window()
-        if not proceed:
-            return False
-        try:
-            keyboard_module.press_and_release(key)
-        finally:
-            self._restore_focus_window(token)
-        return True
+        with self._input_lock:
+            keyboard_module = self._require_keyboard()
+            token, proceed, _game_found = self._focus_game_window()
+            if not proceed:
+                return False
+            try:
+                keyboard_module.press_and_release(key)
+            finally:
+                self._restore_focus_window(token)
+            return True
 
     def _send_team_chat(self, message):
-        keyboard_module = self._require_keyboard()
-        token, proceed = self._focus_game_window()
-        if not proceed:
-            return False
-        try:
-            keyboard_module.press_and_release("enter")
-            self._sleeper(0.2)
-            keyboard_module.write(message)
-            keyboard_module.press_and_release("enter")
-        finally:
-            self._restore_focus_window(token)
-        return True
+        with self._input_lock:
+            keyboard_module = self._require_keyboard()
+            token, proceed, _game_found = self._focus_game_window()
+            if not proceed:
+                return False
+            try:
+                keyboard_module.press_and_release("enter")
+                self._sleeper(0.2)
+                keyboard_module.write(message)
+                keyboard_module.press_and_release("enter")
+            finally:
+                self._restore_focus_window(token)
+            return True
 
     def _note_movement_error(self, exc):
         if self._movement_error_detail is None:
             self._movement_error_detail = "ANTI-AFK INPUT ERROR"
             self._log_status(f"Anti-AFK keyboard input failed: {exc!r}")
-        if self._effective_state == "INGAME" and self._core_live_ok:
+        if self._movement_allowed():
             self._emit_activity("IN-GAME", self._movement_error_detail)
 
-    def _release_held_key(self):
-        key = self._held_key
-        self._held_key = None
-        self._held_release_at = 0.0
-        if key is None:
+    def _turn_camera(self):
+        """Turn by a randomized horizontal angle before a movement burst."""
+        mouse = self._mouse
+        if mouse is None:
             return
+        sign = 1 if self._rng.randrange(2) else -1
+        span = MOVE_TURN_MAX_COUNTS - MOVE_TURN_MIN_COUNTS + 1
+        dx = sign * (MOVE_TURN_MIN_COUNTS + self._rng.randrange(span))
         try:
-            self._kb_release(key)
-        except Exception as exc:
-            self._note_movement_error(exc)
+            mouse.move_relative(dx, 0)
+        except Exception:
+            pass
+
+    def _next_pause_seconds(self):
+        return MOVE_PAUSE_SECONDS + self._rng.randrange(
+            MOVE_PAUSE_JITTER_STEPS + 1
+        )
+
+    def _begin_move_burst(self, now):
+        """Start one anti-AFK burst and keep VALORANT focused while keys are held."""
+        keyboard_module = self._require_keyboard()
+        token, proceed, game_found = self._focus_game_window()
+        if not proceed:
+            if not self._focus_warning_logged:
+                self._focus_warning_logged = True
+                self._log_status(
+                    "Anti-AFK paused: could not focus the VALORANT window"
+                )
+            self._next_move_at = now + MOVE_FOCUS_RETRY_SECONDS
+            return False
+
+        index = self._rng.randrange(len(MOVE_ACTIONS))
+        action, keys = MOVE_ACTIONS[index]
+        pressed = []
+        self._focus_token = token
+        try:
+            if game_found:
+                self._turn_camera()
+            for key in keys:
+                keyboard_module.press(key)
+                pressed.append(key)
+        except Exception:
+            # Roll back any partially pressed keys and restore focus.
+            for key in reversed(pressed):
+                try:
+                    keyboard_module.release(key)
+                except Exception:
+                    pass
+            self._focus_token = None
+            self._restore_focus_window(token)
+            raise
+
+        self._held_keys = pressed
+        self._held_release_at = now + MOVE_HOLD_SECONDS
+        if self._movement_error_detail is not None:
+            self._movement_error_detail = None
+        action_index = self._action_count
+        self._action_count += 1
+        self._action_log(action, str(action_index))
+        self._emit_js("on_action()")
+        return True
+
+    def _release_held_keys(self):
+        with self._input_lock:
+            keys = list(reversed(self._held_keys))
+            self._held_keys = []
+            self._held_release_at = 0.0
+            token = self._focus_token
+            self._focus_token = None
+            keyboard_module = self._keyboard
+            first_error = None
+            try:
+                if keys and keyboard_module is None:
+                    first_error = RuntimeError(
+                        "the 'keyboard' package is not available"
+                    )
+                else:
+                    for key in keys:
+                        try:
+                            keyboard_module.release(key)
+                        except Exception as exc:
+                            if first_error is None:
+                                first_error = exc
+            finally:
+                self._restore_focus_window(token)
+            if first_error is not None:
+                self._note_movement_error(first_error)
+
+    def _yield_movement_input(self, now):
+        """Release any anti-AFK keys before sending chat/F5 input.
+
+        Holding W while typing ``/ff`` would make the game see movement keys
+        held during chat entry; releasing them first keeps chat input clean and
+        gives the game a short pause before the next burst.
+        """
+        with self._input_lock:
+            if not self._held_keys:
+                return
+            self._release_held_keys()
+            self._next_move_at = max(
+                self._next_move_at, now + MOVE_PAUSE_SECONDS
+            )
 
     def _movement_tick(self, now):
         live = self._movement_allowed()
         if live:
             self._emit_activity("IN-GAME", self._ingame_detail())
 
-        if self._held_key is not None:
-            if not live or now >= self._held_release_at:
-                self._release_held_key()
-                self._next_move_at = now + MOVE_PAUSE_SECONDS
-            return
-        if not live or now < self._next_move_at:
-            return
+        with self._input_lock:
+            if self._held_keys:
+                if not live or now >= self._held_release_at:
+                    interrupted = not live
+                    self._release_held_keys()
+                    if interrupted:
+                        self._next_move_at = now + MOVE_PAUSE_SECONDS
+                    else:
+                        self._next_move_at = now + self._next_pause_seconds()
+                return
+            if not live or now < self._next_move_at:
+                return
 
-        index = self._rng.randrange(len(MOVE_ACTIONS))
-        action, key = MOVE_ACTIONS[index]
-        try:
-            delivered = self._kb_press(key)
-        except Exception as exc:
-            self._note_movement_error(exc)
-            self._next_move_at = now + MOVE_HOLD_SECONDS
-            return
-        if not delivered:
-            if not self._focus_warning_logged:
-                self._focus_warning_logged = True
-                self._log_status(
-                    "Anti-AFK paused: could not focus the VALORANT window"
-                )
-            self._next_move_at = now + MOVE_PAUSE_SECONDS
-            return
-
-        self._held_key = key
-        self._held_release_at = now + MOVE_HOLD_SECONDS
-        action_index = self._action_count
-        self._action_count += 1
-        self._action_log(action, str(action_index))
-        self._emit_js("on_action()")
+            try:
+                started = self._begin_move_burst(now)
+            except Exception as exc:
+                self._note_movement_error(exc)
+                self._next_move_at = now + MOVE_ERROR_RETRY_SECONDS
+                return
+            if not started:
+                return
 
 
 # ── Module-level compatibility wrappers ──────────────────────────────────────

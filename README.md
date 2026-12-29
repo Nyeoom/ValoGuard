@@ -87,15 +87,17 @@ Existing settings files that predate `auto_surrender` load with it set to `false
 - **Enabled**: During agent select it picks an owned agent that no teammate has selected or locked, then calls `select/{agentId}` → `lock/{agentId}`.
   - The chosen **Target Agent** is tried first. If it is not owned or already taken, the bot logs that and falls back to a random available owned agent.
   - If all owned agents are taken by teammates, it keeps waiting instead of failing; a teammate can switch picks before locking starts.
-  - Transient errors are retried up to 6 attempts. Permanent errors (for example a 403) show `LOCK FAILED - PICK MANUALLY`.
+  - Transient errors (including 400/409 races while teammates pick) are retried up to 20 attempts. Permanent errors (for example a 403) show `LOCK FAILED - PICK MANUALLY`.
 - **Safety**: The lock is only applied during the agent select phase.
 
 ### Movement keys / background operation
 
 - Movement keys are only sent while a live match is confirmed through Riot's core-game endpoint (`INGAME` + `_core_live_ok`). Keys are never sent in the lobby, agent select, or post-game screens.
-- Anti-AFK runs continuously even when VALORANT is in the background or minimized. For each synthetic keystroke, ValoGuard briefly activates the VALORANT window, sends the key, and restores the previously focused window immediately.
-- If a VALORANT window exists but cannot be focused, the keystroke is skipped (and logged once) so it never lands in an unrelated application. Anti-AFK resumes automatically once the window can be focused.
-- Keys are held for 2 seconds, released, then followed by a 1 second pause.
+- Anti-AFK runs continuously even when VALORANT is in the background or minimized. Each burst turns the camera by a small random amount, holds a random movement combo (`W`, `W+A`, `W+D`, `S`, `A`, `D`) for 2 seconds, releases the keys, then pauses for a random 6–10 seconds. Turning before each burst and using diagonals keeps the character from repeatedly walking into the same wall or corner.
+- While VALORANT is in the background, it stays focused for the entire press → hold → release burst (sending key-down and restoring focus immediately does not produce real in-game movement). The previously focused window is restored when the keys are released, and is left untouched during the pause.
+- If a VALORANT window exists but cannot be focused, the burst is skipped (and logged once) so keys and mouse motion never land in an unrelated application. Anti-AFK resumes automatically once the window can be focused.
+- If the Riot API has a transient failure after a match was already confirmed live, anti-AFK keeps running and the activity line shows `ANTI-AFK ACTIVE - API RETRYING` instead of stopping. A confirmed match end (core-game 404) still pauses and releases keys immediately.
+- Before sending surrender chat (`/ff`) or pressing `F5`, any held movement keys are released first and the burst pause is respected.
 
 ### Round-5 surrender
 
@@ -144,7 +146,7 @@ The test suite covers:
 - Bot state machine (start/stop, lifecycle)
 - Auto-requeue behavior (enabled/disabled, retries, empty/partial mutation responses, edge cases)
 - Agent lock logic (preferred agent fallback, random selection, waiting, edge cases)
-- Movement gating and background input delivery (focus switch/restore, core-game liveness, anti-AFK)
+- Movement gating and background input delivery (burst focus hold/restore, camera turns, movement combos, core-game liveness and API retry, anti-AFK)
 - Round-5 surrender (delayed `/ff`, automatic F5 on surrender votes, second-half retry, log tailing/rotation)
 - API bridge (settings, bot control, window events, single-instance guard)
 - Unit tests for all components

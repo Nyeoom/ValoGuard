@@ -260,6 +260,20 @@ class FakeKeyboard:
         return messages
 
 
+class FakeMouse:
+    """Stand-in for valoguard.MouseController."""
+
+    def __init__(self):
+        self.moves = []
+        self.error = None
+
+    def move_relative(self, dx, dy):
+        if self.error is not None:
+            raise self.error
+        self.moves.append((dx, dy))
+        return True
+
+
 class FakeFocus:
     """Stand-in for valoguard.GameWindowFocus with a simulated foreground."""
 
@@ -366,6 +380,7 @@ class BotHarness(unittest.TestCase):
         self.clock = Clock()
         self.rng = FixedRng()
         self.focus_helper = FakeFocus()
+        self.mouse = FakeMouse()
         self.bot = self.make_bot()
 
     def make_bot(self, **overrides):
@@ -380,6 +395,7 @@ class BotHarness(unittest.TestCase):
             rng=self.rng,
             focus_helper=self.focus_helper,
             game_log_path=None,
+            mouse=self.mouse,
         )
         params.update(overrides)
         return ValoGuardBot(**params)
@@ -436,6 +452,7 @@ class BotHarness(unittest.TestCase):
         keyboard = overrides.pop("keyboard", FakeKeyboard())
         rng = overrides.pop("rng", FixedRng())
         focus_helper = overrides.pop("focus_helper", FakeFocus())
+        mouse = overrides.pop("mouse", FakeMouse())
         if "game_log_path" in overrides:
             game_log_path = overrides.pop("game_log_path")
             if game_log_path is not None:
@@ -456,6 +473,7 @@ class BotHarness(unittest.TestCase):
             game_log_path=(
                 str(game_log_path) if game_log_path is not None else None
             ),
+            mouse=mouse,
         )
         params.update(overrides)
         bot = ValoGuardBot(**params)
@@ -470,6 +488,7 @@ class BotHarness(unittest.TestCase):
             rng=rng,
             focus_helper=focus_helper,
             game_log_path=game_log_path,
+            mouse=mouse,
         )
 
     def append_game_log(self, target, *lines):

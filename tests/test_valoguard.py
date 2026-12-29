@@ -190,13 +190,13 @@ class LifecycleTests(BotHarness):
         bot = self.prepare()
         bot._effective_state = "INGAME"
         bot._pending_requeue = True
-        bot._held_key = "w"
+        bot._held_keys = ["w"]
         bot._had_match = True
 
         bot._prepare_run()
         self.assertEqual(bot._effective_state, "STARTING")
         self.assertFalse(bot._pending_requeue)
-        self.assertIsNone(bot._held_key)
+        self.assertEqual(bot._held_keys, [])
         self.assertFalse(bot._had_match)
         self.assertEqual(bot._action_count, 0)
 
@@ -300,6 +300,7 @@ class LoggingAndEmissionTests(BotHarness):
         )
         self.assertIsNone(bot._game_log_path)
         self.assertIsInstance(bot._focus_helper, valoguard.GameWindowFocus)
+        self.assertIsInstance(bot._mouse, valoguard.MouseController)
         bot._prepare_run()
         self.assertIsNone(bot._game_log_identity)
         self.assertEqual(bot._game_log_offset, 0)
@@ -331,10 +332,16 @@ class LoggingAndEmissionTests(BotHarness):
 
     def test_legacy_helpers(self):
         self.assertEqual(
-            [key for _, key in valoguard.MOVE_ACTIONS],
-            ["w", "s", "a", "d", "space"],
+            [keys for _, keys in valoguard.MOVE_ACTIONS],
+            [("w",), ("w", "a"), ("w", "d"), ("s",), ("a",), ("d",)],
         )
         self.assertEqual(valoguard.move(99), "ERROR: Index out of range")
+        calls = []
+        original = valoguard.perform_movement
+        self.addCleanup(setattr, valoguard, "perform_movement", original)
+        valoguard.perform_movement = calls.append
+        self.assertEqual(valoguard.move(1), "FORWARD + LEFT")
+        self.assertEqual(calls, [("w", "a")])
 
     def test_module_wrappers_use_default_bot(self):
         original = valoguard._default_bot
@@ -1603,6 +1610,7 @@ class AgentLockTests(BotHarness):
                 rng=random.Random(seed),
                 focus_helper=None,
                 game_log_path=None,
+                mouse=None,
             )
             bot._prepare_run()
             bot._poll_state(clock.now)
@@ -1909,7 +1917,9 @@ class AgentLockTests(BotHarness):
         client.pregame_error = RiotRequestError(
             "down", status=503, code="UNAVAILABLE", transient=True
         )
-        for attempt in range(1, 6):
+        limit = valoguard.PREGAME_MAX_LOCK_ATTEMPTS
+        self.assertGreaterEqual(limit, 15)
+        for attempt in range(1, limit):
             bot._poll_state(self.clock.now)
             self.assertEqual(bot._pregame_attempts, attempt)
             self.assertFalse(bot._pregame_failed)
@@ -1918,8 +1928,8 @@ class AgentLockTests(BotHarness):
                 ("AGENT SELECT", f"LOCKING... RETRY {attempt}"),
             )
 
-        bot._poll_state(self.clock.now)  # 6th failure reaches the limit
-        self.assertEqual(bot._pregame_attempts, 6)
+        bot._poll_state(self.clock.now)  # last failure reaches the limit
+        self.assertEqual(bot._pregame_attempts, limit)
         self.assertTrue(bot._pregame_failed)
         self.assertEqual(
             res.window.last_activity(),
@@ -1930,10 +1940,10 @@ class AgentLockTests(BotHarness):
             log.count("Auto-lock attempt failed, retrying: down"), 1
         )
         self.assertEqual(log.count("Auto-lock failed: down"), 1)
-        self.assertEqual(len(client.calls_named("get_pregame_match")), 6)
+        self.assertEqual(len(client.calls_named("get_pregame_match")), limit)
 
         bot._poll_state(self.clock.now)
-        self.assertEqual(len(client.calls_named("get_pregame_match")), 6)
+        self.assertEqual(len(client.calls_named("get_pregame_match")), limit)
 
     def test_transient_error_then_success(self):
         res = self.spawn()
@@ -1961,7 +1971,8 @@ class AgentLockTests(BotHarness):
         client, bot = res.client, res.bot
         client.presence = pregame_presence()
         client.pregame = pregame_info()
-        for attempt in range(1, 6):
+        limit = valoguard.PREGAME_MAX_LOCK_ATTEMPTS
+        for attempt in range(1, limit):
             bot._poll_state(self.clock.now)
             self.assertEqual(bot._pregame_attempts, attempt)
             self.assertFalse(bot._pregame_failed)
@@ -1970,6 +1981,7 @@ class AgentLockTests(BotHarness):
                 ("AGENT SELECT", f"LOCKING... RETRY {attempt}"),
             )
         bot._poll_state(self.clock.now)
+        self.assertEqual(bot._pregame_attempts, limit)
         self.assertTrue(bot._pregame_failed)
         self.assertEqual(
             res.window.last_activity(),
@@ -2208,7 +2220,9 @@ class IntegratedFlowTests(BotHarness):
         self.assertEqual(bot._effective_state, "INGAME")
         self.assertTrue(bot._had_match)
 
-        # 11. First 404 of the second match.
+        # 11. First 404 of the second match (wait out the anti-AFK pause so a
+        #     burst starts before this poll).
+        self.clock.advance(valoguard.MOVE_PAUSE_SECONDS + 1.0)
         client.core_match_id = None
         step()
         self.assertEqual(bot._effective_state, "INGAME")
@@ -2351,6 +2365,63 @@ class SurrenderTests(BotHarness):
             [("focus_window", 101), ("restore_window", 202)],
         )
         self.assertEqual(res.focus_helper.foreground, 202)
+
+    def test_surrender_releases_held_movement_keys_before_chat_and_f5(self):
+        res = self.spawn_ingame()
+        res.focus_helper.foreground = 202
+        res.bot._movement_tick(self.clock.now)
+        self.assertEqual(res.bot._held_keys, ["w"])
+        self.assertEqual(res.keyboard.events, [("press", "w")])
+        self.assertEqual(res.focus_helper.foreground, 101)
+
+        # /ff: the movement key is released and the user's window restored
+        # before chat is opened, then chat focuses the game and restores again.
+        self.round_ended(res, 3)
+        self.at(res, 1000.0)
+        self.at(res, 1003.0)
+        self.assertEqual(res.bot._held_keys, [])
+        self.assertEqual(res.keyboard.events, [
+            ("press", "w"),
+            ("release", "w"),
+            ("press_and_release", "enter"),
+            ("write", "/ff"),
+            ("press_and_release", "enter"),
+        ])
+        self.assertEqual(
+            res.focus_helper.switches(),
+            [
+                ("focus_window", 101),
+                ("restore_window", 202),
+                ("focus_window", 101),
+                ("restore_window", 202),
+            ],
+        )
+        self.assertEqual(res.focus_helper.foreground, 202)
+        self.assertEqual(res.bot._next_move_at, 1003.0 + valoguard.MOVE_PAUSE_SECONDS)
+
+        # Auto-F5 also yields any held burst first.
+        res.bot._movement_tick(1003.0 + valoguard.MOVE_PAUSE_SECONDS)
+        self.assertEqual(res.bot._held_keys, ["w"])
+        self.assertEqual(res.focus_helper.foreground, 101)
+        res.keyboard.events.clear()
+        res.focus_helper.calls.clear()
+        self.vote_request(res)
+        self.vote_bindings(res, 1)
+        self.at(res, 1010.0)
+        self.assertEqual(res.bot._held_keys, [])
+        self.assertEqual(
+            res.keyboard.events,
+            [
+                ("release", "w"),
+                ("press_and_release", "f5"),
+            ],
+        )
+        self.assertEqual(
+            res.focus_helper.switches(),
+            [("restore_window", 202), ("focus_window", 101), ("restore_window", 202)],
+        )
+        self.assertEqual(res.focus_helper.foreground, 202)
+        self.assertEqual(res.bot._next_move_at, 1010.0 + valoguard.MOVE_PAUSE_SECONDS)
 
     def test_surrender_request_skipped_when_game_focus_cannot_be_gained(self):
         res = self.spawn_ingame()
