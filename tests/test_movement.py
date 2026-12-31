@@ -325,6 +325,42 @@ class MovementTests(BotHarness):
         )
         self.assertEqual(repeats, 0)
 
+    def test_action_deck_covers_jump_shot_diagonal_and_utility_moves(self):
+        actions = valoguard.MOVE_ACTIONS
+        self.assertGreaterEqual(len(actions), 32)
+        # Every action moves; jump/shoot/reload/crouch are layered on top of
+        # movement so no burst is wasted standing still.
+        for action in actions:
+            self.assertTrue(action.keys)
+            self.assertNotIn("space", action.keys)
+            self.assertTrue(set(action.keys) <= {"w", "a", "s", "d", "ctrl"})
+
+        jump_keys = {action.keys for action in actions if action.tap == "space"}
+        self.assertTrue(
+            {("w",), ("s",), ("a",), ("d",), ("s", "a"), ("s", "d")}
+            <= jump_keys
+        )
+        shot_actions = [action for action in actions if action.shots > 0]
+        shot_keys = {action.keys for action in shot_actions}
+        self.assertTrue(
+            {("w",), ("s",), ("a",), ("d",), ("w", "a"), ("w", "d"), ("s", "a"), ("s", "d")}
+            <= shot_keys
+        )
+        # Combined jump-shots exist for every cardinal direction.
+        self.assertEqual(
+            {action.keys for action in actions if action.tap == "space" and action.shots > 0},
+            {("w",), ("s",), ("a",), ("d",)},
+        )
+        # Reloads and crouch-walks always keep moving.
+        self.assertTrue(
+            any(action.tap == "r" and action.keys for action in actions)
+        )
+        self.assertTrue(any("ctrl" in action.keys for action in actions))
+        self.assertEqual(
+            {action.direction for action in actions},
+            {"forward", "backwards", "left", "right"},
+        )
+
     def test_action_choice_blocks_same_keys_and_third_same_direction(self):
         self.prepare()
         forward = valoguard.MoveAction("FORWARD", ("w",))

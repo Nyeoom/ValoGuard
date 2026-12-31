@@ -17,6 +17,9 @@ from settings import (  # noqa: E402
     MOVEMENT_RATE_DEFAULT,
     MOVEMENT_RATE_MAX,
     MOVEMENT_RATE_MIN,
+    STOP_AT_RANK_TIER_DEFAULT,
+    STOP_AT_RANK_TIER_MAX,
+    STOP_AT_RANK_TIER_MIN,
     SettingsError,
     SettingsStore,
     default_settings_path,
@@ -34,6 +37,8 @@ class SettingsValidationTests(unittest.TestCase):
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
+                "stop_at_rank": False,
+                "stop_at_rank_tier": 3,
             },
         )
 
@@ -80,6 +85,28 @@ class SettingsValidationTests(unittest.TestCase):
         for bad in (0, 49, 201, -100, 100.0, 100.5, "100", None, True, False, [], {}):
             with self.assertRaises(SettingsError):
                 validate_updates({"movement_rate": bad})
+
+    def test_stop_at_rank_defaults_and_bounds(self):
+        self.assertFalse(DEFAULT_SETTINGS["stop_at_rank"])
+        self.assertEqual(STOP_AT_RANK_TIER_DEFAULT, 3)
+        self.assertEqual(DEFAULT_SETTINGS["stop_at_rank_tier"], 3)
+        self.assertEqual((STOP_AT_RANK_TIER_MIN, STOP_AT_RANK_TIER_MAX), (3, 27))
+        self.assertEqual(
+            validate_updates({"stop_at_rank": True}), {"stop_at_rank": True}
+        )
+        for value in (3, 12, 15, 27):
+            self.assertEqual(
+                validate_updates({"stop_at_rank_tier": value}),
+                {"stop_at_rank_tier": value},
+            )
+
+    def test_stop_at_rank_rejects_invalid_values(self):
+        for bad in (1, 0, 2, 28, 99, -3, 12.0, "12", None, True, False, [], {}):
+            with self.assertRaises(SettingsError):
+                validate_updates({"stop_at_rank_tier": bad})
+        for bad in (1, 0, "true", None, [], {}):
+            with self.assertRaises(SettingsError):
+                validate_updates({"stop_at_rank": bad})
 
 
 
@@ -128,6 +155,8 @@ class SettingsStoreTests(unittest.TestCase):
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
+                "stop_at_rank": False,
+                "stop_at_rank_tier": 3,
             },
         )
         self.assertEqual(store.snapshot(), saved)
@@ -141,6 +170,8 @@ class SettingsStoreTests(unittest.TestCase):
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
+                "stop_at_rank": False,
+                "stop_at_rank_tier": 3,
             },
         )
 
@@ -160,6 +191,8 @@ class SettingsStoreTests(unittest.TestCase):
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
+                "stop_at_rank": False,
+                "stop_at_rank_tier": 3,
             },
         )
 
@@ -182,6 +215,8 @@ class SettingsStoreTests(unittest.TestCase):
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
+                "stop_at_rank": False,
+                "stop_at_rank_tier": 3,
             },
         )
         self.assertEqual(self.path.read_text(encoding="utf-8"), before)
@@ -221,6 +256,8 @@ class SettingsStoreTests(unittest.TestCase):
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
+                "stop_at_rank": False,
+                "stop_at_rank_tier": 3,
             },
         )
         self.assertIn("auto_requeue", store.load_error)
@@ -237,6 +274,8 @@ class SettingsStoreTests(unittest.TestCase):
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
+                "stop_at_rank": False,
+                "stop_at_rank_tier": 3,
             },
         )
         self.assertIsNone(store.load_error)
@@ -255,6 +294,8 @@ class SettingsStoreTests(unittest.TestCase):
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
+                "stop_at_rank": False,
+                "stop_at_rank_tier": 3,
             },
         )
         self.assertIsNone(reloaded.load_error)
@@ -361,6 +402,43 @@ class SettingsStoreTests(unittest.TestCase):
         fallback = SettingsStore(self.path)
         self.assertEqual(fallback.snapshot()["movement_rate"], 100)
         self.assertIn("movement_rate", fallback.load_error or "")
+
+    def test_stop_at_rank_persists_and_old_files_default_off(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(
+            json.dumps(
+                {
+                    "auto_requeue": True,
+                    "auto_lock_agent": True,
+                    "auto_surrender": False,
+                    "preferred_agent_id": None,
+                    "movement_rate": 100,
+                }
+            ),
+            encoding="utf-8",
+        )
+        old_store = SettingsStore(self.path)
+        self.assertFalse(old_store.snapshot()["stop_at_rank"])
+        self.assertEqual(old_store.snapshot()["stop_at_rank_tier"], 3)
+        self.assertIsNone(old_store.load_error)
+
+        saved = old_store.update(
+            {"stop_at_rank": True, "stop_at_rank_tier": 15}
+        )
+        self.assertTrue(saved["stop_at_rank"])
+        self.assertEqual(saved["stop_at_rank_tier"], 15)
+        reloaded = SettingsStore(self.path)
+        self.assertTrue(reloaded.snapshot()["stop_at_rank"])
+        self.assertEqual(reloaded.snapshot()["stop_at_rank_tier"], 15)
+        self.assertIsNone(reloaded.load_error)
+
+        # Out-of-range values in a hand-edited file fall back to the default.
+        self.path.write_text(
+            json.dumps({"stop_at_rank_tier": 99}), encoding="utf-8"
+        )
+        fallback = SettingsStore(self.path)
+        self.assertEqual(fallback.snapshot()["stop_at_rank_tier"], 3)
+        self.assertIn("stop_at_rank_tier", fallback.load_error or "")
 
     def test_preferred_agent_id_persists_and_clears(self):
         jett = "add6443a-41bd-e414-f6ad-e58d267f4e95"

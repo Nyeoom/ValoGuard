@@ -16,7 +16,9 @@ _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
 
-_BOOL_KEYS = frozenset({"auto_requeue", "auto_lock_agent", "auto_surrender"})
+_BOOL_KEYS = frozenset(
+    {"auto_requeue", "auto_lock_agent", "auto_surrender", "stop_at_rank"}
+)
 
 # Movement rate is a percentage of the base anti-AFK pace: 100% pauses 6-10s
 # after each burst, 200% pauses half as long, 50% twice as long.
@@ -24,18 +26,30 @@ MOVEMENT_RATE_MIN = 50
 MOVEMENT_RATE_MAX = 200
 MOVEMENT_RATE_DEFAULT = 100
 
+# Competitive tiers from Riot's MMR payload: 3 = Iron 1 ... 27 = Radiant.
+# The target defaults to the lowest rank (Iron 1) so enabling the option
+# without picking a rank stops once the account is at the bottom.
+STOP_AT_RANK_TIER_MIN = 3
+STOP_AT_RANK_TIER_MAX = 27
+STOP_AT_RANK_TIER_DEFAULT = 3
+
 # Auto-requeue is opt-in because unwanted re-queues lead to agent-select dodges.
 # Auto-locking is on by default so a manually started queue does not dodge either.
 # preferred_agent_id=None locks a random owned agent; a UUID targets that agent.
 # Auto-surrender is opt-in: it sends /ff at the start of round 5, votes yes
 # (F5) on surrender votes, and retries at the start of the second half if the
 # round-5 vote did not pass.
+# stop_at_rank is opt-in: when enabled, the current act's competitive rank is
+# checked before every auto-requeue and queueing stops once the rank is at or
+# below stop_at_rank_tier.
 DEFAULT_SETTINGS = {
     "auto_requeue": False,
     "auto_lock_agent": True,
     "auto_surrender": False,
     "preferred_agent_id": None,
     "movement_rate": MOVEMENT_RATE_DEFAULT,
+    "stop_at_rank": False,
+    "stop_at_rank_tier": STOP_AT_RANK_TIER_DEFAULT,
 }
 
 
@@ -66,6 +80,18 @@ def _validate_value(key: str, value):
             raise SettingsError(
                 "Setting 'movement_rate' must be between "
                 f"{MOVEMENT_RATE_MIN} and {MOVEMENT_RATE_MAX}."
+            )
+        return value
+    if key == "stop_at_rank_tier":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise SettingsError(
+                "Setting 'stop_at_rank_tier' must be a whole number between "
+                f"{STOP_AT_RANK_TIER_MIN} and {STOP_AT_RANK_TIER_MAX}."
+            )
+        if value < STOP_AT_RANK_TIER_MIN or value > STOP_AT_RANK_TIER_MAX:
+            raise SettingsError(
+                "Setting 'stop_at_rank_tier' must be between "
+                f"{STOP_AT_RANK_TIER_MIN} and {STOP_AT_RANK_TIER_MAX}."
             )
         return value
     if key == "preferred_agent_id":

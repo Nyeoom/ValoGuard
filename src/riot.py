@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Item type used by Riot's store entitlement endpoint for agents.
@@ -33,6 +34,51 @@ CLIENT_PLATFORM = (
 
 VALORANT_API_VERSION_URL = "https://valorant-api.com/v1/version"
 VALORANT_API_AGENTS_URL = "https://valorant-api.com/v1/agents?isPlayableCharacter=true"
+VALORANT_API_SEASONS_URL = "https://valorant-api.com/v1/seasons"
+
+# Competitive tiers from Riot's MMR payload: 0/1/2 mean unranked/unused,
+# 3 = Iron 1, 4 = Iron 2, ... 26 = Immortal 3 and 27 = Radiant.
+COMPETITIVE_TIER_MIN = 3
+COMPETITIVE_TIER_MAX = 27
+COMPETITIVE_SEASON_CACHE_SECONDS = 600.0
+_RANK_DIVISIONS = (
+    "Iron",
+    "Bronze",
+    "Silver",
+    "Gold",
+    "Platinum",
+    "Diamond",
+    "Ascendant",
+    "Immortal",
+)
+
+
+def _build_competitive_tier_names() -> dict[int, str]:
+    names = {}
+    for division_index, division in enumerate(_RANK_DIVISIONS):
+        for division_number in range(1, 4):
+            tier = COMPETITIVE_TIER_MIN + division_index * 3 + division_number - 1
+            names[tier] = f"{division} {division_number}"
+    names[COMPETITIVE_TIER_MAX] = "Radiant"
+    return names
+
+
+COMPETITIVE_TIER_NAMES = _build_competitive_tier_names()
+
+
+def competitive_tier_name(tier) -> str:
+    """Return a display name such as ``Gold 1`` for a competitive tier."""
+    if isinstance(tier, bool) or not isinstance(tier, int):
+        return "Unranked"
+    return COMPETITIVE_TIER_NAMES.get(tier, "Unranked")
+
+
+def list_competitive_tiers() -> list[dict]:
+    """Return the ranked competitive tiers in ascending order."""
+    return [
+        {"tier": tier, "name": COMPETITIVE_TIER_NAMES[tier]}
+        for tier in sorted(COMPETITIVE_TIER_NAMES)
+    ]
 
 VALID_REGIONS = ("na", "eu", "latam", "br", "ap", "kr", "pbe")
 REGION_SHARD_OVERRIDES = {"latam": "na", "br": "na"}
@@ -157,6 +203,41 @@ class PregameInfo:
     self_agent_id: str | None
     self_state: str
     taken_agent_ids: frozenset[str]
+
+
+@dataclass(frozen=True)
+class PlayerMmr:
+    """Competitive rank snapshot for the current act.
+
+    ``known=False`` means the payload did not let us identify the current
+    act's entry (for example the seasons lookup failed and there is no latest
+    competitive update). Callers must treat that as "unknown", not "unranked".
+    """
+
+    tier: int = 0
+    ranked_rating: int = 0
+    season_id: str | None = None
+    known: bool = True
+
+    @property
+    def is_ranked(self) -> bool:
+        return self.known and self.tier >= COMPETITIVE_TIER_MIN
+
+    @property
+    def tier_name(self) -> str:
+        if not self.known:
+            return "Unknown"
+        if not self.is_ranked:
+            return "Unranked"
+        return competitive_tier_name(self.tier)
+
+    @property
+    def label(self) -> str:
+        if not self.known:
+            return "Unknown"
+        if not self.is_ranked:
+            return "Unranked"
+        return f"{self.tier_name} ({self.ranked_rating} RR)"
 
 
 @dataclass
@@ -479,6 +560,123 @@ def parse_pregame(data, puuid: str, fallback_match_id: str | None = None) -> Pre
     )
 
 
+def _int_or_default(value, default=0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value
+
+
+def parse_mmr(payload, current_season_id=None) -> PlayerMmr:
+    """Parse Riot's player MMR payload into the current act's competitive rank.
+
+    Riot stores one seasonal entry per act under
+    ``QueueSkills.competitive.SeasonalInfoBySeasonID``. When the current act ID
+    is known we only use that entry (missing means unranked in the new act).
+    Without it we fall back to ``LatestCompetitiveUpdate``; if seasonal entries
+    exist but there is no way to tell which act is current, the result is marked
+    unknown so callers can pause instead of guessing.
+    """
+    if not isinstance(payload, dict):
+        raise RiotRequestError(
+            "Riot API returned an invalid MMR response.", transient=True
+        )
+
+    queue_skills = payload.get("QueueSkills")
+    competitive = (
+        queue_skills.get("competitive") if isinstance(queue_skills, dict) else None
+    )
+    seasonal = (
+        competitive.get("SeasonalInfoBySeasonID")
+        if isinstance(competitive, dict)
+        else None
+    )
+    seasonal = seasonal if isinstance(seasonal, dict) else {}
+    latest = payload.get("LatestCompetitiveUpdate")
+    latest = latest if isinstance(latest, dict) else None
+    latest_season = _str_or_none(latest.get("SeasonID")) if latest else None
+
+    season_id = _str_or_none(current_season_id)
+    if season_id is None:
+        season_id = latest_season
+
+    if season_id is None:
+        if seasonal:
+            return PlayerMmr(known=False)
+        return PlayerMmr(known=True)
+
+    entry = seasonal.get(season_id)
+    if isinstance(entry, dict):
+        tier = max(0, _int_or_default(entry.get("CompetitiveTier"), 0))
+        rating = max(0, _int_or_default(entry.get("RankedRating"), 0))
+        return PlayerMmr(
+            tier=tier,
+            ranked_rating=rating,
+            season_id=season_id,
+            known=True,
+        )
+
+    # No seasonal entry for the current act. Use the latest competitive
+    # update only when it belongs to this same act.
+    if latest is not None and latest_season == season_id:
+        tier = max(0, _int_or_default(latest.get("TierAfterUpdate"), 0))
+        rating = max(0, _int_or_default(latest.get("RankedRatingAfterUpdate"), 0))
+        return PlayerMmr(
+            tier=tier,
+            ranked_rating=rating,
+            season_id=season_id,
+            known=True,
+        )
+
+    return PlayerMmr(season_id=season_id, known=True)
+
+
+def _parse_iso_datetime(value):
+    text = _str_or_none(value)
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def parse_active_competitive_season(payload, now=None) -> str | None:
+    """Return the UUID of the competitive Act active at ``now`` (UTC)."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        return None
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
+
+    active = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        season_type = str(entry.get("type") or "")
+        if "::Act" not in season_type and not season_type.lower().endswith("act"):
+            continue
+        season_id = _str_or_none(entry.get("uuid"))
+        start = _parse_iso_datetime(entry.get("startTime"))
+        end = _parse_iso_datetime(entry.get("endTime"))
+        if not season_id or start is None or end is None:
+            continue
+        if start <= now < end:
+            active.append((start, season_id))
+    if not active:
+        return None
+    active.sort(key=lambda item: item[0])
+    return active[-1][1]
+
+
 def agent_user_agent(client_version: str) -> str:
     match = re.search(r"(\d+)", client_version or "")
     major = match.group(1) if match else "13"
@@ -528,6 +726,8 @@ class RiotClient:
         self._owned_agents_cache: list[Agent] | None = None
         self._owned_agents_cache_at = 0.0
         self._agent_catalog_attempted = False
+        self._competitive_season_id: str | None = None
+        self._competitive_season_cache_at = 0.0
 
     @property
     def region(self) -> str | None:
@@ -544,6 +744,8 @@ class RiotClient:
         self._shard = None
         self._owned_agents_cache = None
         self._owned_agents_cache_at = 0.0
+        self._competitive_season_id = None
+        self._competitive_season_cache_at = 0.0
 
     def _get_lockfile(self, force=False) -> Lockfile:
         if force or self._lockfile is None:
@@ -1031,3 +1233,51 @@ class RiotClient:
             self._owned_agents_cache = agents
             self._owned_agents_cache_at = now
         return list(agents)
+
+    def get_current_competitive_season(self, force=False) -> str | None:
+        """Return the active competitive Act UUID from valorant-api.com.
+
+        Best-effort: returns ``None`` on network/parse failures so callers can
+        fall back to the latest competitive update. Successful lookups are
+        cached briefly because an Act lasts weeks.
+        """
+        now = time.monotonic()
+        if (
+            not force
+            and self._competitive_season_id
+            and (now - self._competitive_season_cache_at)
+            < COMPETITIVE_SEASON_CACHE_SECONDS
+        ):
+            return self._competitive_season_id
+        try:
+            response = self._transport.request(
+                "GET",
+                VALORANT_API_SEASONS_URL,
+                headers={"Accept": "application/json", "User-Agent": "ValoGuard/3"},
+                timeout=min(self._timeout, 5.0),
+                verify=True,
+            )
+        except TransportError:
+            return None
+        if response.status != 200:
+            return None
+        try:
+            payload = json.loads(response.text)
+        except ValueError:
+            return None
+        season_id = parse_active_competitive_season(payload)
+        if season_id:
+            self._competitive_season_id = season_id
+            self._competitive_season_cache_at = now
+        return season_id
+
+    def get_mmr(self, current_season_id=None) -> PlayerMmr:
+        """Fetch the player's current competitive rank (read-only PD call)."""
+        self._ensure_glz()
+        if current_season_id is None:
+            try:
+                current_season_id = self.get_current_competitive_season()
+            except Exception:
+                current_season_id = None
+        data = self._api_request("pd", "GET", f"/mmr/v1/players/{self._puuid}")
+        return parse_mmr(data, current_season_id=current_season_id)

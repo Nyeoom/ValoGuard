@@ -32,6 +32,7 @@ from vg_helpers import (  # noqa: E402
     FakeWindow,
     FixedRng,
     ingame_presence,
+    make_mmr,
     make_party,
     menus_presence,
     pregame_info,
@@ -1422,6 +1423,559 @@ class AutoRequeueTests(BotHarness):
         self.assertIsNone(bot._requeue_notice)
         self.assertEqual(
             res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY")
+        )
+
+
+class RankStopTests(BotHarness):
+    def start_match_and_end(self, res, advance=1.0):
+        client, bot = res.client, res.bot
+        client.presence = ingame_presence(queue_id="swiftplay")
+        client.core_match_id = MATCH_ID
+        bot._poll_state(self.clock.now)
+        self.assertEqual(bot._effective_state, "INGAME")
+        self.clock.advance(advance)
+        client.core_match_id = None
+        bot._poll_state(self.clock.now)  # 404 #1
+        self.clock.advance(advance)
+        bot._poll_state(self.clock.now)  # 404 #2 -> POSTGAME + requeue
+        self.assertEqual(bot._effective_state, "POSTGAME")
+
+    def test_stops_when_rank_at_or_below_target(self):
+        cases = (
+            (3, 3, "Iron 1"),
+            (3, 15, "Iron 1"),
+            (12, 15, "Gold 1"),
+            (15, 15, "Platinum 1"),
+            (21, 27, "Ascendant 1"),
+            (27, 27, "Radiant"),
+        )
+        for tier, target, rank_name in cases:
+            with self.subTest(tier=tier, target=target):
+                res = self.spawn(
+                    auto_requeue=True,
+                    stop_at_rank=True,
+                    stop_at_rank_tier=target,
+                )
+                res.client.mmr = make_mmr(tier=tier, ranked_rating=42)
+                self.start_match_and_end(res)
+                bot, client = res.bot, res.client
+                target_name = valoguard.competitive_tier_name(target)
+                self.assertFalse(bot._pending_requeue)
+                self.assertTrue(bot._stopped_at_rank)
+                self.assertEqual(
+                    client.calls_named("get_mmr"), [("get_mmr", None)]
+                )
+                self.assertEqual(client.calls_named("get_party"), [])
+                self.assertEqual(client.calls_named("join_queue"), [])
+                self.assertEqual(
+                    res.window.last_activity(),
+                    ("POST-GAME", f"STOPPED AT {rank_name.upper()}"),
+                )
+                log = self.log_text(res.log_dir)
+                self.assertIn(
+                    f"Match ended - auto-requeue enabled (swiftplay); "
+                    f"stop at {target_name} or below",
+                    log,
+                )
+                self.assertIn(
+                    f"Competitive rank: {rank_name} (42 RR) "
+                    f"(stop target: {target_name} or below)",
+                    log,
+                )
+                self.assertIn(
+                    f"Auto-requeue stopped: rank {rank_name} is at or below "
+                    f"target {target_name}",
+                    log,
+                )
+                self.assertIn(
+                    f"action: STOP AT RANK -> {rank_name} <= {target_name}",
+                    log,
+                )
+
+                # Returning to the lobby keeps the notice and never queues.
+                self.clock.advance(1.0)
+                client.presence = menus_presence()
+                bot._poll_state(self.clock.now)
+                self.assertEqual(bot._effective_state, "MENUS")
+                self.assertTrue(bot._stopped_at_rank)
+                self.assertEqual(
+                    res.window.last_activity(),
+                    ("LOBBY", f"STOPPED AT {rank_name.upper()}"),
+                )
+                self.clock.advance(10.0)
+                bot._poll_state(self.clock.now)
+                self.assertEqual(len(client.calls_named("get_mmr")), 1)
+                self.assertEqual(client.calls_named("join_queue"), [])
+                self.assertEqual(client.calls_named("get_party"), [])
+
+    def test_above_target_requeues_after_rank_check(self):
+        cases = (
+            (4, 3, "Iron 2"),
+            (13, 12, "Gold 2"),
+            (16, 15, "Platinum 2"),
+            (27, 26, "Radiant"),
+        )
+        for tier, target, rank_name in cases:
+            with self.subTest(tier=tier, target=target):
+                res = self.spawn(
+                    auto_requeue=True,
+                    stop_at_rank=True,
+                    stop_at_rank_tier=target,
+                )
+                res.client.mmr = make_mmr(tier=tier, ranked_rating=77)
+                self.start_match_and_end(res)
+                bot, client = res.bot, res.client
+                target_name = valoguard.competitive_tier_name(target)
+                self.assertEqual(
+                    client.call_names()[-3:],
+                    ["get_mmr", "get_party", "join_queue"],
+                )
+                self.assertEqual(
+                    client.calls_named("get_mmr"), [("get_mmr", None)]
+                )
+                self.assertEqual(
+                    client.calls_named("join_queue"), [("join_queue", PARTY_ID)]
+                )
+                self.assertFalse(bot._pending_requeue)
+                self.assertFalse(bot._stopped_at_rank)
+                self.assertEqual(
+                    res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY")
+                )
+                log = self.log_text(res.log_dir)
+                self.assertIn(
+                    f"Competitive rank: {rank_name} (77 RR) "
+                    f"(stop target: {target_name} or below)",
+                    log,
+                )
+                self.assertNotIn("Auto-requeue stopped", log)
+                self.assertNotIn("action: STOP AT RANK", log)
+
+    def test_unranked_allows_requeue_without_stopping(self):
+        for tier in (0, 1, 2):
+            with self.subTest(tier=tier):
+                res = self.spawn(
+                    auto_requeue=True,
+                    stop_at_rank=True,
+                    stop_at_rank_tier=15,
+                )
+                res.client.mmr = make_mmr(tier=tier, ranked_rating=0)
+                self.start_match_and_end(res)
+                client, bot = res.client, res.bot
+                self.assertEqual(
+                    client.calls_named("get_mmr"), [("get_mmr", None)]
+                )
+                self.assertEqual(
+                    client.calls_named("join_queue"), [("join_queue", PARTY_ID)]
+                )
+                self.assertFalse(bot._stopped_at_rank)
+                self.assertEqual(
+                    res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY")
+                )
+                self.assertIn(
+                    "Competitive rank: Unranked "
+                    "(stop target: Platinum 1 or below)",
+                    self.log_text(res.log_dir),
+                )
+
+    def test_stop_disabled_skips_rank_lookup(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=False, stop_at_rank_tier=15
+        )
+        res.client.mmr = make_mmr(tier=3, ranked_rating=0)
+        self.start_match_and_end(res)
+        self.assertEqual(res.client.calls_named("get_mmr"), [])
+        self.assertEqual(
+            res.client.calls_named("join_queue"), [("join_queue", PARTY_ID)]
+        )
+        self.assertEqual(res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
+
+    def test_requeue_disabled_does_not_stop_or_fetch_rank(self):
+        res = self.spawn(
+            auto_requeue=False, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        res.client.mmr = make_mmr(tier=12, ranked_rating=0)
+        self.start_match_and_end(res)
+        self.assertEqual(res.client.calls_named("get_mmr"), [])
+        self.assertEqual(res.client.calls_named("join_queue"), [])
+        self.assertEqual(
+            res.window.last_activity(), ("POST-GAME", "AUTO-REQUEUE OFF")
+        )
+
+    def test_stop_target_defaults_to_iron_1(self):
+        res = self.spawn(auto_requeue=True, stop_at_rank=True)
+        res.client.mmr = make_mmr(tier=3, ranked_rating=0)
+        self.start_match_and_end(res)
+        self.assertEqual(res.client.calls_named("join_queue"), [])
+        self.assertEqual(
+            res.window.last_activity(), ("POST-GAME", "STOPPED AT IRON 1")
+        )
+
+    def test_presence_leaving_match_checks_rank_before_requeue(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        client, bot = res.client, res.bot
+        client.mmr = make_mmr(tier=12, ranked_rating=1)
+        client.presence = ingame_presence()
+        client.core_match_id = MATCH_ID
+        bot._poll_state(self.clock.now)
+        client.presence = menus_presence(
+            queue_id="swiftplay", party_state="DEFAULT"
+        )
+        bot._poll_state(self.clock.now)
+        self.assertEqual(bot._effective_state, "MENUS")
+        self.assertEqual(client.calls_named("get_mmr"), [("get_mmr", None)])
+        self.assertEqual(client.calls_named("join_queue"), [])
+        self.assertTrue(bot._stopped_at_rank)
+        self.assertEqual(
+            res.window.last_activity(), ("LOBBY", "STOPPED AT GOLD 1")
+        )
+
+    def test_rank_fetch_error_pauses_requeue_then_retries(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        client, bot = res.client, res.bot
+        client.mmr_error = RiotRequestError(
+            "mmr unavailable", status=503, code="UNAVAILABLE", transient=True
+        )
+        self.start_match_and_end(res)
+        self.assertEqual(len(client.calls_named("get_mmr")), 1)
+        self.assertEqual(client.calls_named("get_party"), [])
+        self.assertEqual(client.calls_named("join_queue"), [])
+        self.assertTrue(bot._pending_requeue)
+        self.assertFalse(bot._stopped_at_rank)
+        self.assertEqual(bot._rank_check_failures, 1)
+        self.assertEqual(
+            bot._next_requeue_at, self.clock.now + valoguard.RANK_RETRY_SECONDS
+        )
+        self.assertEqual(
+            res.window.last_activity(),
+            ("POST-GAME", "RANK CHECK FAILED - RETRYING"),
+        )
+        self.assertIn(
+            "Rank check failed, requeue paused: mmr unavailable",
+            self.log_text(res.log_dir),
+        )
+
+        # Too early: no second read.
+        self.clock.advance(1.0)
+        bot._poll_state(self.clock.now)
+        self.assertEqual(len(client.calls_named("get_mmr")), 1)
+
+        # After the backoff a second failure is retried silently in the log.
+        self.clock.advance(5.0)
+        bot._poll_state(self.clock.now)
+        self.assertEqual(len(client.calls_named("get_mmr")), 2)
+        self.assertEqual(bot._rank_check_failures, 2)
+        self.assertEqual(
+            len(
+                self.log_lines_matching(
+                    "Rank check failed, requeue paused", res.log_dir
+                )
+            ),
+            1,
+        )
+        self.assertEqual(client.calls_named("join_queue"), [])
+
+        # API recovers and rank is above the target -> requeue succeeds.
+        client.mmr_error = None
+        client.mmr = make_mmr(tier=16, ranked_rating=10)
+        self.clock.advance(6.0)
+        bot._poll_state(self.clock.now)
+        self.assertEqual(len(client.calls_named("get_mmr")), 3)
+        self.assertEqual(
+            client.calls_named("join_queue"), [("join_queue", PARTY_ID)]
+        )
+        self.assertFalse(bot._pending_requeue)
+        self.assertEqual(bot._rank_check_failures, 0)
+        self.assertIsNone(bot._rank_notice)
+        self.assertEqual(
+            res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY")
+        )
+
+    def test_rank_fetch_error_then_rank_at_target_stops(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        client, bot = res.client, res.bot
+        client.mmr_script = [
+            RiotUnavailable("riot offline"),
+            make_mmr(tier=12, ranked_rating=5),
+        ]
+        self.start_match_and_end(res)
+        self.assertTrue(bot._pending_requeue)
+        self.assertEqual(
+            res.window.last_activity(),
+            ("POST-GAME", "RANK CHECK FAILED - RETRYING"),
+        )
+        self.clock.advance(valoguard.RANK_RETRY_SECONDS)
+        bot._poll_state(self.clock.now)
+        self.assertFalse(bot._pending_requeue)
+        self.assertTrue(bot._stopped_at_rank)
+        self.assertEqual(client.calls_named("join_queue"), [])
+        self.assertEqual(
+            res.window.last_activity(), ("POST-GAME", "STOPPED AT GOLD 1")
+        )
+
+    def test_unknown_rank_is_retried_not_treated_as_unranked(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        client, bot = res.client, res.bot
+        client.mmr = make_mmr(known=False)
+        self.start_match_and_end(res)
+        self.assertTrue(bot._pending_requeue)
+        self.assertEqual(client.calls_named("join_queue"), [])
+        self.assertEqual(
+            res.window.last_activity(),
+            ("POST-GAME", "RANK CHECK FAILED - RETRYING"),
+        )
+        self.assertIn(
+            "Competitive rank could not be determined for the current act.",
+            self.log_text(res.log_dir),
+        )
+        client.mmr = make_mmr(tier=16, ranked_rating=0)
+        self.clock.advance(valoguard.RANK_RETRY_SECONDS)
+        bot._poll_state(self.clock.now)
+        self.assertEqual(
+            client.calls_named("join_queue"), [("join_queue", PARTY_ID)]
+        )
+        self.assertEqual(res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
+
+    def test_unexpected_rank_error_is_held(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        res.client.mmr_error = RuntimeError("boom")
+        self.start_match_and_end(res)
+        self.assertTrue(res.bot._pending_requeue)
+        self.assertEqual(res.client.calls_named("join_queue"), [])
+        self.assertEqual(
+            res.window.last_activity(),
+            ("POST-GAME", "RANK CHECK FAILED - RETRYING"),
+        )
+        self.assertIn(
+            "Unexpected error: RuntimeError('boom')",
+            self.log_text(res.log_dir),
+        )
+
+    def test_rank_is_cached_while_retrying_join(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        client, bot = res.client, res.bot
+        client.mmr = make_mmr(tier=16, ranked_rating=10)
+        client.join_error = RiotRequestError(
+            "try again", status=503, code="UNAVAILABLE", transient=True
+        )
+        self.start_match_and_end(res)
+        self.assertEqual(len(client.calls_named("get_mmr")), 1)
+        self.assertEqual(len(client.calls_named("join_queue")), 1)
+        self.assertTrue(bot._pending_requeue)
+        self.assertEqual(
+            res.window.last_activity(), ("POST-GAME", "RETRYING REQUEUE")
+        )
+        client.join_error = None
+        self.clock.advance(valoguard.POSTGAME_REQUEUE_RETRY_SECONDS)
+        bot._poll_state(self.clock.now)
+        self.assertEqual(len(client.calls_named("get_mmr")), 1)
+        self.assertEqual(len(client.calls_named("join_queue")), 2)
+        self.assertFalse(bot._pending_requeue)
+        self.assertEqual(res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
+
+    def test_lowering_target_after_stop_resumes_requeue(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        res.client.mmr = make_mmr(tier=15, ranked_rating=42)
+        self.start_match_and_end(res)
+        client, bot = res.client, res.bot
+        self.assertTrue(bot._stopped_at_rank)
+
+        # Raising the target keeps the stop in place.
+        res.store.update({"stop_at_rank_tier": 21})
+        self.clock.advance(1.0)
+        bot._poll_state(self.clock.now)
+        self.assertTrue(bot._stopped_at_rank)
+        self.assertEqual(client.calls_named("join_queue"), [])
+        self.assertEqual(
+            res.window.last_activity(), ("POST-GAME", "STOPPED AT PLATINUM 1")
+        )
+
+        # Lowering it below the current rank lifts the stop immediately using
+        # the cached rank (no second MMR fetch).
+        res.store.update({"stop_at_rank_tier": 12})
+        self.clock.advance(1.0)
+        bot._poll_state(self.clock.now)
+        self.assertFalse(bot._stopped_at_rank)
+        self.assertFalse(bot._pending_requeue)
+        self.assertEqual(client.calls_named("get_mmr"), [("get_mmr", None)])
+        self.assertEqual(
+            client.calls_named("join_queue"), [("join_queue", PARTY_ID)]
+        )
+        self.assertEqual(res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
+        log = self.log_text(res.log_dir)
+        self.assertIn("Rank stop no longer applies - auto-requeue resumed", log)
+        self.assertIn("action: AUTO-REQUEUE -> rank stop lifted", log)
+
+    def test_disabling_stop_after_stop_resumes_requeue(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        res.client.mmr = make_mmr(tier=15, ranked_rating=42)
+        self.start_match_and_end(res)
+        client, bot = res.client, res.bot
+        self.assertTrue(bot._stopped_at_rank)
+        res.store.update({"stop_at_rank": False})
+        self.clock.advance(1.0)
+        bot._poll_state(self.clock.now)
+        self.assertFalse(bot._stopped_at_rank)
+        self.assertEqual(client.calls_named("get_mmr"), [("get_mmr", None)])
+        self.assertEqual(
+            client.calls_named("join_queue"), [("join_queue", PARTY_ID)]
+        )
+        self.assertEqual(res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
+
+    def test_disabling_stop_during_rank_failure_pause_resumes_immediately(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        client, bot = res.client, res.bot
+        client.mmr_error = RiotRequestError(
+            "mmr unavailable", status=503, code="UNAVAILABLE", transient=True
+        )
+        self.start_match_and_end(res)
+        self.assertTrue(bot._pending_requeue)
+        self.assertEqual(
+            res.window.last_activity(),
+            ("POST-GAME", "RANK CHECK FAILED - RETRYING"),
+        )
+        self.assertEqual(len(client.calls_named("get_mmr")), 1)
+
+        # Turning the stop off lifts the pause without waiting for the backoff
+        # and without another rank lookup.
+        res.store.update({"stop_at_rank": False})
+        self.clock.advance(1.0)
+        bot._poll_state(self.clock.now)
+        self.assertIsNone(bot._rank_notice)
+        self.assertFalse(bot._pending_requeue)
+        self.assertEqual(len(client.calls_named("get_mmr")), 1)
+        self.assertEqual(
+            client.calls_named("join_queue"), [("join_queue", PARTY_ID)]
+        )
+        self.assertEqual(res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
+
+    def test_disabling_auto_requeue_while_stopped_clears_notice(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        res.client.mmr = make_mmr(tier=12, ranked_rating=0)
+        self.start_match_and_end(res)
+        client, bot = res.client, res.bot
+        self.assertEqual(
+            res.window.last_activity(), ("POST-GAME", "STOPPED AT GOLD 1")
+        )
+        res.store.update({"auto_requeue": False})
+        self.clock.advance(1.0)
+        bot._poll_state(self.clock.now)
+        self.assertFalse(bot._stopped_at_rank)
+        self.assertIsNone(bot._requeue_notice)
+        self.assertEqual(
+            res.window.last_activity(), ("POST-GAME", "AUTO-REQUEUE OFF")
+        )
+        self.assertEqual(client.calls_named("join_queue"), [])
+
+        # Re-enabling auto-requeue mid-post-game does not arm a requeue.
+        res.store.update({"auto_requeue": True})
+        self.clock.advance(1.0)
+        bot._poll_state(self.clock.now)
+        self.assertFalse(bot._pending_requeue)
+        self.assertEqual(client.calls_named("join_queue"), [])
+        self.assertEqual(
+            res.window.last_activity(), ("POST-GAME", "WAITING FOR MATCH")
+        )
+
+    def test_new_match_resets_rank_cache_and_rechecks(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        client, bot = res.client, res.bot
+        client.mmr = make_mmr(tier=15, ranked_rating=42)
+        self.start_match_and_end(res)
+        self.assertTrue(bot._stopped_at_rank)
+        self.assertEqual(
+            res.window.last_activity(), ("POST-GAME", "STOPPED AT PLATINUM 1")
+        )
+
+        # Player queues manually and starts another match.
+        self.clock.advance(1.0)
+        client.presence = pregame_presence(queue_id="swiftplay")
+        bot._poll_state(self.clock.now)
+        self.assertEqual(bot._effective_state, "PREGAME")
+        self.assertFalse(bot._stopped_at_rank)
+        self.assertIsNone(bot._requeue_notice)
+        self.assertFalse(bot._rank_checked_for_match)
+
+        self.clock.advance(1.0)
+        client.presence = ingame_presence(queue_id="swiftplay")
+        client.core_match_id = MATCH_ID
+        bot._poll_state(self.clock.now)
+        self.assertEqual(bot._effective_state, "INGAME")
+        self.assertTrue(bot._had_match)
+
+        # The next match ends with a lower rank; rank is fetched again.
+        client.mmr = make_mmr(tier=12, ranked_rating=3)
+        self.clock.advance(1.0)
+        client.core_match_id = None
+        bot._poll_state(self.clock.now)
+        self.clock.advance(1.0)
+        bot._poll_state(self.clock.now)
+        self.assertEqual(bot._effective_state, "POSTGAME")
+        self.assertEqual(len(client.calls_named("get_mmr")), 2)
+        self.assertEqual(client.calls_named("join_queue"), [])
+        self.assertEqual(
+            res.window.last_activity(), ("POST-GAME", "STOPPED AT GOLD 1")
+        )
+
+    def test_manual_queue_clears_stop_notice(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        res.client.mmr = make_mmr(tier=15, ranked_rating=42)
+        self.start_match_and_end(res)
+        client, bot = res.client, res.bot
+        self.clock.advance(1.0)
+        client.presence = menus_presence(
+            queue_id="swiftplay", party_state="MATCHMAKING"
+        )
+        bot._poll_state(self.clock.now)
+        self.assertEqual(bot._effective_state, "QUEUEING")
+        self.assertFalse(bot._stopped_at_rank)
+        self.assertIsNone(bot._requeue_notice)
+        self.assertEqual(res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
+        self.assertEqual(client.calls_named("join_queue"), [])
+
+    def test_enabling_stop_during_match_applies_at_match_end(self):
+        res = self.spawn(auto_requeue=True)
+        client, bot = res.client, res.bot
+        client.mmr = make_mmr(tier=12, ranked_rating=0)
+        client.presence = ingame_presence()
+        client.core_match_id = MATCH_ID
+        bot._poll_state(self.clock.now)
+        res.store.update({"stop_at_rank": True, "stop_at_rank_tier": 15})
+        client.core_match_id = None
+        bot._poll_state(self.clock.now)
+        bot._poll_state(self.clock.now)
+        self.assertEqual(bot._effective_state, "POSTGAME")
+        self.assertEqual(client.calls_named("join_queue"), [])
+        self.assertEqual(
+            res.window.last_activity(), ("POST-GAME", "STOPPED AT GOLD 1")
+        )
+        self.assertIn(
+            "Match ended - auto-requeue enabled (swiftplay); "
+            "stop at Platinum 1 or below",
+            self.log_text(res.log_dir),
         )
 
 

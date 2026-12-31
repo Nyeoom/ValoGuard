@@ -8,18 +8,56 @@ const DEFAULT_SETTINGS = {
   auto_surrender: false,
   preferred_agent_id: null,
   movement_rate: 100,
+  stop_at_rank: false,
+  stop_at_rank_tier: 3,
 };
-const BOOL_SETTING_KEYS = ["auto_requeue", "auto_lock_agent", "auto_surrender"];
+const BOOL_SETTING_KEYS = [
+  "auto_requeue",
+  "auto_lock_agent",
+  "auto_surrender",
+  "stop_at_rank",
+];
 const TOGGLE_IDS = {
   auto_requeue: "toggle-requeue",
   auto_lock_agent: "toggle-agent",
   auto_surrender: "toggle-surrender",
+  stop_at_rank: "toggle-rank",
 };
 const STATE_IDS = {
   auto_requeue: "state-requeue",
   auto_lock_agent: "state-agent",
   auto_surrender: "state-surrender",
+  stop_at_rank: "state-rank",
 };
+
+// Competitive tiers from Riot's MMR payload: 3 = Iron 1 ... 27 = Radiant.
+const STOP_AT_RANK_TIER_MIN = 3;
+const STOP_AT_RANK_TIER_MAX = 27;
+const STOP_AT_RANK_TIER_DEFAULT = 3;
+const RANK_DIVISIONS = [
+  "Iron",
+  "Bronze",
+  "Silver",
+  "Gold",
+  "Platinum",
+  "Diamond",
+  "Ascendant",
+  "Immortal",
+];
+const COMPETITIVE_RANKS = (() => {
+  const ranks = [];
+  RANK_DIVISIONS.forEach((division, divisionIndex) => {
+    for (let divisionNumber = 1; divisionNumber <= 3; divisionNumber += 1) {
+      ranks.push({
+        tier:
+          STOP_AT_RANK_TIER_MIN + divisionIndex * 3 + divisionNumber - 1,
+        name: `${division} ${divisionNumber}`,
+      });
+    }
+  });
+  ranks.push({ tier: STOP_AT_RANK_TIER_MAX, name: "Radiant" });
+  return ranks;
+})();
 
 let startTime = null;
 let actionCount = 0;
@@ -75,9 +113,12 @@ function getSelectedAgentName() {
 function settingsSummary() {
   const requeue = settings.auto_requeue ? "ON" : "OFF";
   const surrender = settings.auto_surrender ? "ON" : "OFF";
+  const rankStop = settings.stop_at_rank
+    ? ` · STOP AT ${stopRankName(settings.stop_at_rank_tier).toUpperCase()}`
+    : "";
   const suffix = `SURRENDER ${surrender}`;
   if (!settings.auto_lock_agent) {
-    return `AUTO-REQUEUE ${requeue} · AGENT LOCK OFF · ${suffix}`;
+    return `AUTO-REQUEUE ${requeue}${rankStop} · AGENT LOCK OFF · ${suffix}`;
   }
   const agentName = getSelectedAgentName();
   const target = agentName
@@ -85,7 +126,7 @@ function settingsSummary() {
     : settings.preferred_agent_id
       ? "CUSTOM"
       : "RANDOM";
-  return `AUTO-REQUEUE ${requeue} · AGENT LOCK: ${target} · ${suffix}`;
+  return `AUTO-REQUEUE ${requeue}${rankStop} · AGENT LOCK: ${target} · ${suffix}`;
 }
 
 function renderActivity() {
@@ -196,6 +237,22 @@ function clampMovementRate(raw) {
   );
 }
 
+function clampStopRank(raw) {
+  const numeric = Number(raw);
+  if (!Number.isFinite(numeric)) return STOP_AT_RANK_TIER_DEFAULT;
+  const rounded = Math.round(numeric);
+  return Math.min(
+    STOP_AT_RANK_TIER_MAX,
+    Math.max(STOP_AT_RANK_TIER_MIN, rounded),
+  );
+}
+
+function stopRankName(tier) {
+  const safe = clampStopRank(tier);
+  const rank = COMPETITIVE_RANKS.find((item) => item.tier === safe);
+  return rank ? rank.name : "Iron 1";
+}
+
 function formatPauseSeconds(value) {
   const rounded = Math.round(value * 10) / 10;
   return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
@@ -226,6 +283,12 @@ function normalizeSettings(raw) {
       Number.isFinite(raw.movement_rate)
     ) {
       next.movement_rate = clampMovementRate(raw.movement_rate);
+    }
+    if (
+      typeof raw.stop_at_rank_tier === "number" &&
+      Number.isFinite(raw.stop_at_rank_tier)
+    ) {
+      next.stop_at_rank_tier = clampStopRank(raw.stop_at_rank_tier);
     }
   }
   return next;
@@ -272,7 +335,19 @@ function populateAgentSelect() {
   select.value = settings.preferred_agent_id || "";
 }
 
+function populateRankSelect() {
+  const select = document.getElementById("select-rank-stop");
+  if (!select || select.options.length > 0) return;
+  for (const rank of COMPETITIVE_RANKS) {
+    const opt = document.createElement("option");
+    opt.value = String(rank.tier);
+    opt.textContent = rank.name;
+    select.appendChild(opt);
+  }
+}
+
 function renderSettings() {
+  populateRankSelect();
   for (const key of BOOL_SETTING_KEYS) {
     const enabled = !!settings[key];
     const el = document.getElementById(TOGGLE_IDS[key]);
@@ -327,6 +402,17 @@ function renderSettings() {
     } else {
       desc.textContent = "Lock a random owned agent during agent select.";
     }
+  }
+
+  const stopTier = clampStopRank(settings.stop_at_rank_tier);
+  const rankSelect = document.getElementById("select-rank-stop");
+  if (rankSelect) {
+    rankSelect.value = String(stopTier);
+    rankSelect.disabled = savingSettings || !settings.stop_at_rank;
+  }
+  const rankDesc = document.getElementById("rank-stop-desc");
+  if (rankDesc) {
+    rankDesc.textContent = `Stop auto-requeueing once your rank is ${stopRankName(stopTier)} or below.`;
   }
 
   renderActivity();
@@ -524,6 +610,10 @@ function selectPreferredAgent(value) {
   saveSettingUpdate("preferred_agent_id", normalized);
 }
 
+function selectStopRank(value) {
+  saveSettingUpdate("stop_at_rank_tier", clampStopRank(value));
+}
+
 async function loadAgents() {
   try {
     const response = await callApi("get_agents");
@@ -576,6 +666,7 @@ function initUi() {
     });
   }
   window.addEventListener("resize", updateSettingsScrollHint);
+  populateRankSelect();
   renderSettings();
   updateSettingsScrollHint();
 }

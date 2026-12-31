@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -16,18 +17,26 @@ import riot  # noqa: E402
 from riot import (  # noqa: E402
     AGENT_ITEM_TYPE,
     CLIENT_PLATFORM,
+    COMPETITIVE_TIER_MAX,
+    COMPETITIVE_TIER_MIN,
+    COMPETITIVE_TIER_NAMES,
     Agent,
     HttpResponse,
     Lockfile,
+    PlayerMmr,
     RiotClient,
     RiotError,
     RiotRequestError,
     RiotUnavailable,
     TransportError,
     agent_user_agent,
+    competitive_tier_name,
+    list_competitive_tiers,
     normalize_region,
+    parse_active_competitive_season,
     parse_deployment,
     parse_lockfile,
+    parse_mmr,
     parse_party,
     parse_pregame,
     parse_presence,
@@ -44,6 +53,8 @@ HUSH = "ddd5a15c-4fbe-42fa-3789-11a55ca5ee04"
 JETT = "add6443a-41bd-e414-f6ad-e58d267f4e95"
 UNKNOWN_AGENT = "11111111-2222-3333-4444-555555555555"
 VERSION = "release-13.11-shipping-8-6022148"
+SEASON_ID = "d816f426-48ea-f052-117f-9697a155b319"
+OLD_SEASON_ID = "8102cd81-43a0-d0d7-bd59-47b8fe9bed1b"
 
 
 def b64(obj) -> str:
@@ -97,6 +108,75 @@ def pregame_payload(players=None, match_id=MATCH_ID, ally_team_id="ally"):
     return {
         "ID": match_id,
         "AllyTeam": {"TeamID": ally_team_id, "Players": players},
+    }
+
+
+def mmr_payload(
+    season_id=SEASON_ID,
+    tier=15,
+    rr=42,
+    latest=None,
+    include_entry=True,
+    season_info=None,
+):
+    seasonal = {}
+    if season_info is not None:
+        seasonal = season_info
+    elif include_entry:
+        seasonal[season_id] = {
+            "SeasonID": season_id,
+            "NumberOfWins": 10,
+            "NumberOfGames": 20,
+            "Rank": tier,
+            "CompetitiveTier": tier,
+            "RankedRating": rr,
+        }
+    payload = {
+        "Version": 1,
+        "Subject": PUUID,
+        "QueueSkills": {"competitive": {"SeasonalInfoBySeasonID": seasonal}},
+    }
+    if latest is not None:
+        payload["LatestCompetitiveUpdate"] = latest
+    return payload
+
+
+def latest_payload(season_id=SEASON_ID, tier=15, rr=42):
+    return {
+        "MatchID": MATCH_ID,
+        "SeasonID": season_id,
+        "TierAfterUpdate": tier,
+        "RankedRatingAfterUpdate": rr,
+        "AFKPenalty": 0,
+    }
+
+
+def seasons_payload():
+    return {
+        "status": 200,
+        "data": [
+            {
+                "uuid": "episode-parent",
+                "displayName": "EPISODE",
+                "type": "EAresSeasonType::Episode",
+                "startTime": "2026-01-01T00:00:00Z",
+                "endTime": "2027-01-01T00:00:00Z",
+            },
+            {
+                "uuid": OLD_SEASON_ID,
+                "displayName": "ACT V",
+                "type": "EAresSeasonType::Act",
+                "startTime": "2026-08-19T00:00:00Z",
+                "endTime": "2026-10-14T00:00:00Z",
+            },
+            {
+                "uuid": SEASON_ID,
+                "displayName": "ACT VI",
+                "type": "EAresSeasonType::Act",
+                "startTime": "2026-10-14T00:00:00Z",
+                "endTime": "2027-01-06T00:00:00Z",
+            },
+        ],
     }
 
 
@@ -410,6 +490,181 @@ class ParsePregameTests(unittest.TestCase):
             parse_pregame(None, PUUID)
 
 
+class ParseMmrAndSeasonTests(unittest.TestCase):
+    def test_competitive_tier_names(self):
+        self.assertEqual(COMPETITIVE_TIER_MIN, 3)
+        self.assertEqual(COMPETITIVE_TIER_MAX, 27)
+        self.assertEqual(len(COMPETITIVE_TIER_NAMES), 25)
+        self.assertEqual(competitive_tier_name(3), "Iron 1")
+        self.assertEqual(competitive_tier_name(5), "Iron 3")
+        self.assertEqual(competitive_tier_name(6), "Bronze 1")
+        self.assertEqual(competitive_tier_name(12), "Gold 1")
+        self.assertEqual(competitive_tier_name(15), "Platinum 1")
+        self.assertEqual(competitive_tier_name(21), "Ascendant 1")
+        self.assertEqual(competitive_tier_name(26), "Immortal 3")
+        self.assertEqual(competitive_tier_name(27), "Radiant")
+        for unranked in (0, 1, 2, 28, -1, None, "15", True):
+            self.assertEqual(competitive_tier_name(unranked), "Unranked")
+        tiers = list_competitive_tiers()
+        self.assertEqual([item["tier"] for item in tiers], list(range(3, 28)))
+        self.assertEqual(tiers[0]["name"], "Iron 1")
+        self.assertEqual(tiers[-1]["name"], "Radiant")
+
+    def test_parse_mmr_current_season_entry(self):
+        mmr = parse_mmr(mmr_payload(tier=15, rr=42), current_season_id=SEASON_ID)
+        self.assertEqual(mmr.tier, 15)
+        self.assertEqual(mmr.ranked_rating, 42)
+        self.assertEqual(mmr.season_id, SEASON_ID)
+        self.assertTrue(mmr.known)
+        self.assertTrue(mmr.is_ranked)
+        self.assertEqual(mmr.tier_name, "Platinum 1")
+        self.assertEqual(mmr.label, "Platinum 1 (42 RR)")
+
+    def test_parse_mmr_unranked_current_season(self):
+        payload = mmr_payload()
+        payload["QueueSkills"]["competitive"]["SeasonalInfoBySeasonID"][SEASON_ID][
+            "CompetitiveTier"
+        ] = 0
+        mmr = parse_mmr(payload, current_season_id=SEASON_ID)
+        self.assertTrue(mmr.known)
+        self.assertFalse(mmr.is_ranked)
+        self.assertEqual(mmr.tier_name, "Unranked")
+        self.assertEqual(mmr.label, "Unranked")
+
+    def test_new_act_without_entry_is_unranked_even_with_old_latest(self):
+        old_latest = latest_payload(season_id=OLD_SEASON_ID, tier=15, rr=42)
+        payload = mmr_payload(
+            season_id=OLD_SEASON_ID,
+            tier=15,
+            rr=42,
+            latest=old_latest,
+        )
+        mmr = parse_mmr(payload, current_season_id=SEASON_ID)
+        self.assertTrue(mmr.known)
+        self.assertFalse(mmr.is_ranked)
+        self.assertEqual(mmr.tier, 0)
+        self.assertEqual(mmr.season_id, SEASON_ID)
+
+    def test_latest_update_used_when_entry_missing_for_same_season(self):
+        payload = mmr_payload(
+            include_entry=False,
+            latest=latest_payload(season_id=SEASON_ID, tier=12, rr=7),
+        )
+        mmr = parse_mmr(payload, current_season_id=SEASON_ID)
+        self.assertTrue(mmr.known)
+        self.assertTrue(mmr.is_ranked)
+        self.assertEqual(mmr.tier, 12)
+        self.assertEqual(mmr.ranked_rating, 7)
+        self.assertEqual(mmr.tier_name, "Gold 1")
+
+    def test_latest_update_fallback_without_season_lookup(self):
+        payload = mmr_payload(
+            include_entry=False,
+            latest=latest_payload(season_id=OLD_SEASON_ID, tier=21, rr=55),
+        )
+        mmr = parse_mmr(payload, current_season_id=None)
+        self.assertTrue(mmr.known)
+        self.assertEqual(mmr.season_id, OLD_SEASON_ID)
+        self.assertEqual(mmr.tier, 21)
+        self.assertEqual(mmr.ranked_rating, 55)
+        self.assertEqual(mmr.tier_name, "Ascendant 1")
+
+    def test_seasonal_entries_without_season_id_are_unknown(self):
+        payload = mmr_payload(tier=15, rr=42)
+        mmr = parse_mmr(payload, current_season_id=None)
+        self.assertFalse(mmr.known)
+        self.assertEqual(mmr.tier_name, "Unknown")
+        self.assertEqual(mmr.label, "Unknown")
+        self.assertFalse(mmr.is_ranked)
+
+    def test_empty_mmr_is_known_unranked(self):
+        mmr = parse_mmr({}, current_season_id=None)
+        self.assertTrue(mmr.known)
+        self.assertFalse(mmr.is_ranked)
+        self.assertEqual(mmr.tier, 0)
+
+    def test_invalid_values_are_sanitized(self):
+        payload = {
+            "QueueSkills": {
+                "competitive": {
+                    "SeasonalInfoBySeasonID": {
+                        SEASON_ID: {"CompetitiveTier": "15", "RankedRating": -5}
+                    }
+                }
+            }
+        }
+        mmr = parse_mmr(payload, current_season_id=SEASON_ID)
+        self.assertEqual(mmr.tier, 0)
+        self.assertEqual(mmr.ranked_rating, 0)
+        payload["QueueSkills"]["competitive"]["SeasonalInfoBySeasonID"][SEASON_ID] = {
+            "CompetitiveTier": 12,
+            "RankedRating": 7,
+        }
+        mmr = parse_mmr(payload, current_season_id=SEASON_ID)
+        self.assertEqual(mmr.tier, 12)
+        self.assertEqual(mmr.ranked_rating, 7)
+
+    def test_parse_mmr_invalid_payload_is_transient_error(self):
+        for bad in (None, [], "nope", 5):
+            with self.assertRaises(RiotRequestError) as ctx:
+                parse_mmr(bad)
+            self.assertTrue(ctx.exception.transient)
+
+    def test_parse_active_competitive_season(self):
+        payload = seasons_payload()
+        inside = datetime(2026, 12, 30, tzinfo=timezone.utc)
+        self.assertEqual(parse_active_competitive_season(payload, now=inside), SEASON_ID)
+        before_old = datetime(2026, 8, 19, tzinfo=timezone.utc)
+        self.assertEqual(
+            parse_active_competitive_season(payload, now=before_old), OLD_SEASON_ID
+        )
+        gap = datetime(2026, 10, 14, tzinfo=timezone.utc)
+        self.assertEqual(parse_active_competitive_season(payload, now=gap), SEASON_ID)
+        after = datetime(2027, 2, 1, tzinfo=timezone.utc)
+        self.assertIsNone(parse_active_competitive_season(payload, now=after))
+        # Naive datetimes are treated as UTC.
+        self.assertEqual(
+            parse_active_competitive_season(
+                payload, now=datetime(2026, 12, 30, 12, 0)
+            ),
+            SEASON_ID,
+        )
+
+    def test_parse_active_competitive_season_ignores_invalid_entries(self):
+        payload = {
+            "data": [
+                "nope",
+                {"uuid": "x", "type": "EAresSeasonType::Act"},
+                {
+                    "uuid": "bad-time",
+                    "type": "EAresSeasonType::Act",
+                    "startTime": "nope",
+                    "endTime": "2027-01-01T00:00:00Z",
+                },
+                {
+                    "uuid": "episode",
+                    "type": "EAresSeasonType::Episode",
+                    "startTime": "2026-01-01T00:00:00Z",
+                    "endTime": "2027-01-01T00:00:00Z",
+                },
+                {
+                    "uuid": "good",
+                    "type": "EAresSeasonType::Act",
+                    "startTime": "2026-01-01T00:00:00Z",
+                    "endTime": "2027-01-01T00:00:00Z",
+                },
+            ]
+        }
+        self.assertEqual(
+            parse_active_competitive_season(
+                payload, now=datetime(2026, 6, 1, tzinfo=timezone.utc)
+            ),
+            "good",
+        )
+        for bad in (None, [], {}, {"data": "nope"}):
+            self.assertIsNone(parse_active_competitive_season(bad))
+
+
 class RiotClientTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="valoguard-riot-")
@@ -445,6 +700,8 @@ class RiotClientTests(unittest.TestCase):
         )
         self.entitlements = [CHAMBER, RAZE, HUSH]
         self.agents_catalog = None
+        self.mmr = mmr_payload(tier=15, rr=42)
+        self.seasons = seasons_payload()
         self.token_sequence = []
         self.token_calls = 0
         self.override = {}
@@ -510,11 +767,15 @@ class RiotClientTests(unittest.TestCase):
             path = url[len(pd):]
             if path == f"/store/v1/entitlements/{PUUID}/{AGENT_ITEM_TYPE}":
                 return ok({"Entitlements": [{"TypeID": AGENT_ITEM_TYPE, "ItemID": i} for i in self.entitlements]})
+            if path == f"/mmr/v1/players/{PUUID}":
+                return ok(self.mmr)
             return err(404, "RESOURCE_NOT_FOUND")
         if url == riot.VALORANT_API_VERSION_URL:
             return ok({"data": {"branch": "release-13.11", "buildVersion": "8", "version": "13.11.00.6022148", "riotClientVersion": VERSION}})
         if url == riot.VALORANT_API_AGENTS_URL:
             return ok({"data": self.agents_catalog or []})
+        if url == riot.VALORANT_API_SEASONS_URL:
+            return ok(self.seasons)
         return None
 
     def make_client(self, **kwargs):
@@ -841,6 +1102,123 @@ class RiotClientTests(unittest.TestCase):
         self.assertEqual(client.get_owned_agents(), [])
         self.entitlements = [CHAMBER]
         self.assertEqual(client.get_owned_agents(), [Agent(CHAMBER, "Chamber")])
+
+    # ── competitive rank / MMR ──
+    def test_get_mmr_uses_current_season_and_pd_endpoint(self):
+        client = self.make_client()
+        with mock.patch.object(
+            riot, "parse_active_competitive_season", return_value=SEASON_ID
+        ):
+            mmr = client.get_mmr()
+        self.assertEqual(mmr.tier, 15)
+        self.assertEqual(mmr.ranked_rating, 42)
+        self.assertEqual(mmr.tier_name, "Platinum 1")
+        self.assertEqual(mmr.season_id, SEASON_ID)
+        pd_requests = [
+            r for r in self.transport.requests if "pd.na.a.pvp.net" in r["url"]
+        ]
+        self.assertEqual(
+            pd_requests[0]["url"],
+            f"https://pd.na.a.pvp.net/mmr/v1/players/{PUUID}",
+        )
+        self.assertEqual(pd_requests[0]["method"], "GET")
+        self.assertTrue(pd_requests[0]["verify"])
+        seasons_requests = [
+            r
+            for r in self.transport.requests
+            if r["url"] == riot.VALORANT_API_SEASONS_URL
+        ]
+        self.assertEqual(len(seasons_requests), 1)
+        self.assertEqual(seasons_requests[0]["method"], "GET")
+
+    def test_current_season_is_cached(self):
+        client = self.make_client()
+        with mock.patch.object(
+            riot, "parse_active_competitive_season", return_value=SEASON_ID
+        ) as parser:
+            self.assertEqual(
+                client.get_current_competitive_season(), SEASON_ID
+            )
+            self.assertEqual(
+                client.get_current_competitive_season(), SEASON_ID
+            )
+        self.assertEqual(parser.call_count, 1)
+        seasons_requests = [
+            r
+            for r in self.transport.requests
+            if r["url"] == riot.VALORANT_API_SEASONS_URL
+        ]
+        self.assertEqual(len(seasons_requests), 1)
+        # force=True refetches.
+        with mock.patch.object(
+            riot, "parse_active_competitive_season", return_value=OLD_SEASON_ID
+        ):
+            self.assertEqual(
+                client.get_current_competitive_season(force=True), OLD_SEASON_ID
+            )
+
+    def test_get_mmr_falls_back_to_latest_update_when_seasons_fail(self):
+        self.mmr = mmr_payload(
+            season_id=OLD_SEASON_ID,
+            tier=12,
+            rr=20,
+            latest=latest_payload(season_id=OLD_SEASON_ID, tier=12, rr=20),
+        )
+        for failure in (
+            HttpResponse(500, "{}"),
+            TransportError("offline"),
+            HttpResponse(200, "not json"),
+        ):
+            with self.subTest(failure=failure):
+                client = self.make_client()
+                self.override[
+                    ("GET", riot.VALORANT_API_SEASONS_URL)
+                ] = failure
+                mmr = client.get_mmr()
+                self.assertEqual(mmr.tier, 12)
+                self.assertEqual(mmr.tier_name, "Gold 1")
+                self.assertEqual(mmr.season_id, OLD_SEASON_ID)
+
+    def test_get_mmr_falls_back_without_seasons_fetch_when_forced_none(self):
+        client = self.make_client()
+        self.mmr = mmr_payload(
+            season_id=OLD_SEASON_ID,
+            tier=9,
+            rr=0,
+            include_entry=False,
+            latest=latest_payload(season_id=OLD_SEASON_ID, tier=9, rr=0),
+        )
+        mmr = client.get_mmr(current_season_id="")
+
+        # Empty string is treated as "no season id" so the latest update is
+        # used instead of fetching valorant-api.com.
+        self.assertEqual(mmr.tier, 9)
+        seasons_requests = [
+            r
+            for r in self.transport.requests
+            if r["url"] == riot.VALORANT_API_SEASONS_URL
+        ]
+        self.assertEqual(seasons_requests, [])
+
+    def test_get_mmr_errors_propagate(self):
+        client = self.make_client()
+        with mock.patch.object(
+            riot, "parse_active_competitive_season", return_value=SEASON_ID
+        ):
+            self.override[
+                ("GET", f"https://pd.na.a.pvp.net/mmr/v1/players/{PUUID}")
+            ] = err(503, "UNAVAILABLE", "try later")
+            with self.assertRaises(RiotRequestError) as ctx:
+                client.get_mmr()
+            self.assertTrue(ctx.exception.transient)
+            self.assertEqual(ctx.exception.status, 503)
+
+            self.override[
+                ("GET", f"https://pd.na.a.pvp.net/mmr/v1/players/{PUUID}")
+            ] = HttpResponse(200, "[]")
+            with self.assertRaises(RiotRequestError) as ctx:
+                client.get_mmr()
+            self.assertTrue(ctx.exception.transient)
 
     # ── auth / version / error handling ──
     def test_401_refreshes_token_and_retries(self):

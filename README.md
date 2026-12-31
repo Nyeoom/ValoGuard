@@ -31,9 +31,10 @@ Never get AFK penalties again by using ValoGuard, the best anti-AFK optimized fo
 
 - [x] Valorant-themed native GUI (frameless, non-resizable)
 - [x] Real-time session timer and action counter
-- [x] Continuous anti-AFK movement, even while VALORANT is in the background or minimized — varied directions, strafes, diagonals, jumps and shooting
+- [x] Continuous anti-AFK movement, even while VALORANT is in the background or minimized — 32 varied actions mixing directions, strafes, diagonals, jumps, shooting, reloads and crouch-walks
 - [x] Adjustable movement rate slider (50%–200%) in a scrollable settings menu, applied live while the bot runs
 - [x] Auto-requeue toggle (continue queuing after current match ends)
+- [x] Stop-at-rank threshold — optionally stop auto-requeueing once your competitive rank reaches a chosen tier (Iron 1 through Radiant)
 - [x] Agent auto-lock (choose a specific agent to lock, or random owned agent, with automatic fallback if taken/unowned)
 - [x] Optional round-5 surrender (sends `/ff` at round 5, votes yes with F5, retries at the second half if the vote fails)
 - [x] Single-instance guard (prevents two copies of ValoGuard from running at once)
@@ -50,6 +51,7 @@ The settings menu (gear icon) lets you configure:
 | Setting | Default | Description |
 |---------|---------|-------------|
 | **Auto-requeue** | `false` | Choose whether the bot continues queuing after the current match ends. Enabled only when the bot was INGAME at match end. |
+| **Stop at Rank** | `false` / `Iron 1` | Opt-in auto-requeue stop. Before each auto-requeue, ValoGuard reads your current Act's competitive rank and stops queueing once that rank is at or below the selected tier (Iron 1 through Radiant). Unranked accounts keep queueing; rank lookup failures pause the requeue and retry instead of queueing blindly. |
 | **Movement Rate** | `100` | Slider from `50` to `200` (%). Controls how often anti-AFK bursts run: `100%` pauses 6–10 seconds between bursts, `200%` halves the pause (3–5s), and `50%` doubles it (12–20s). Applies live to the running bot. |
 | **Agent Lock** | `true` | Automatically lock an agent during agent select so the match doesn't dodge. |
 | **Target Agent** | `null` (Random) | Pick a specific agent to lock first, or leave on **Random (Any Owned)**. If your chosen agent is already taken or not owned, ValoGuard automatically falls back to a random available owned agent. |
@@ -63,11 +65,13 @@ Each toggle shows an explicit **ON/OFF** label next to its switch, and the movem
   "auto_lock_agent": true,
   "auto_surrender": false,
   "preferred_agent_id": null,
-  "movement_rate": 100
+  "movement_rate": 100,
+  "stop_at_rank": false,
+  "stop_at_rank_tier": 3
 }
 ```
 
-Existing settings files that predate newer options load missing keys with their defaults (`auto_surrender: false`, `movement_rate: 100`).
+`stop_at_rank_tier` uses Riot's competitive tier numbers: `3` = Iron 1, `4` = Iron 2, … `12` = Gold 1, … `26` = Immortal 3, `27` = Radiant. Existing settings files that predate newer options load missing keys with their defaults (`auto_surrender: false`, `movement_rate: 100`, `stop_at_rank: false`, `stop_at_rank_tier: 3`).
 
 ## How each feature works
 
@@ -84,6 +88,18 @@ Existing settings files that predate newer options load missing keys with their 
   - While still on the post-game screen, retries every 6 seconds until the lobby is reached; transient HTTP errors such as 403/429 are retried, while definitive answers (not party leader, no party, queue unavailable) stop immediately.
   - Queue/join responses with empty or partial 2xx bodies are treated as successful instead of being misreported as failures.
 
+### Stop at rank
+
+- **Disabled (default)**: Auto-requeue behaves as before and no rank lookup is made.
+- **Enabled**: Right before every auto-requeue, ValoGuard performs a read-only `GET /mmr/v1/players/{puuid}` request (via the `pd` shard host) and reads the current competitive Act's seasonal entry (`CompetitiveTier` and `RankedRating`).
+  - The active Act is resolved from the public `valorant-api.com/v1/seasons` list by its start/end time and cached for 10 minutes. If that lookup fails, the `LatestCompetitiveUpdate.SeasonID` from the MMR response is used instead.
+  - The account is stopped when its current Act tier is **at or below** the selected target. For example, target **Gold 1** stops at Gold 1, Silver 3, Bronze 2, Iron 1, etc., and keeps queueing at Gold 2 and above.
+  - The activity line shows `STOPPED AT <RANK>` (for example `STOPPED AT GOLD 1`) and the log records the rank, RR and target. The check result is cached for the match cycle, so a failed queue join does not trigger extra MMR requests; it is cleared when the next match starts.
+  - **Unranked** (no placement in the current Act) is not treated as reaching the target: the bot logs `Competitive rank: Unranked` and continues queueing.
+  - **Unknown / lookup failure**: if the rank cannot be determined (Riot API error, no seasonal entry and no usable latest update, or no active Act information), the requeue is held with `RANK CHECK FAILED - RETRYING` and the read-only lookup is retried every 6 seconds. It never queues blindly past a configured threshold.
+  - **Live changes**: raising the target keeps an existing stop in place; lowering it below the current rank, or turning **Stop at Rank** off, resumes the pending auto-requeue immediately using the cached rank. Turning **Auto-requeue** off clears the stop notice. Manual queueing is never blocked.
+  - Only the rank check runs when auto-requeue is enabled; `stop_at_rank` has no effect while **Auto-requeue** is off.
+
 ### Agent lock
 
 - **Disabled**: No locking occurs.
@@ -98,8 +114,8 @@ Existing settings files that predate newer options load missing keys with their 
 - Movement keys are only sent while a live match is confirmed through Riot's core-game endpoint (`INGAME` + `_core_live_ok`). Keys are never sent in the lobby, agent select, or post-game screens.
 - Anti-AFK runs continuously even when VALORANT is in the background or minimized.
 - **Varied actions**: each burst turns the camera by a varied random angle (mixing small adjustments with wider turns, never three turns in the same direction in a row), then holds a movement action for 2 seconds before releasing the keys.
-  - The shuffled action deck has 18 actions: forward, backwards, left/right strafes, forward/backwards diagonals, jumps (`SPACE`), short left-click shooting bursts, and combined jump-shots.
-  - Every action moves the character (jumping or shooting is combined with movement), and the deck is reshuffled each cycle so the same few actions are not repeated.
+  - The shuffled action deck has 32 actions: forward, backwards, left/right strafes, forward/backwards diagonals, jumps (`SPACE`), short left-click shooting bursts, combined jump-shots, diagonal jumps and diagonal shot combos, reload strafes (`R`), and crouch-walks (`CTRL` + movement).
+  - Every action moves the character (jumping, shooting, reloading or crouching is combined with movement), and the deck is reshuffled each cycle so the same few actions are not repeated.
   - Anti-repeat rules skip an action with the same movement keys as the previous burst and never allow the same travel direction three bursts in a row, so the character does not keep pushing into the same wall or corner.
 - **Adjustable rate**: after each burst the bot pauses for a jittered 6–10 seconds at `100%` movement rate. The **Movement Rate** slider scales that pause inversely (`50%` = 12–20s, `200%` = 3–5s) and rescales the current pause live when changed while the bot is running.
 - **Shooting / jumping**: shooting uses relative left-click mouse events while VALORANT is focused for the burst; jumps tap and release `SPACE` during the burst. Both are ignored safely if mouse input is unavailable.
@@ -154,9 +170,11 @@ The test suite covers:
 
 - Bot state machine (start/stop, lifecycle)
 - Auto-requeue behavior (enabled/disabled, retries, empty/partial mutation responses, edge cases)
+- Stop-at-rank behavior (tier mapping and boundaries, at/below vs above target, unranked, unknown/failed lookups with retry, caching per match cycle, live target/disable changes, new-match reset, manual queue)
+- Competitive season and MMR parsing (active Act selection by time window, seasonal entry, latest-update fallback, unranked and invalid payloads)
 - Agent lock logic (preferred agent fallback, random selection, waiting, edge cases)
-- Movement gating and background input delivery (burst focus hold/restore, varied camera turns and movement actions, jumps/shooting, shuffled deck anti-repeat, adjustable movement rate and live rate changes, core-game liveness and API retry, anti-AFK)
-- Settings validation and persistence (including the movement-rate bounds and default for older settings files)
+- Movement gating and background input delivery (burst focus hold/restore, varied camera turns and movement actions, jumps/shooting, shuffled 32-action deck anti-repeat, adjustable movement rate and live rate changes, core-game liveness and API retry, anti-AFK)
+- Settings validation and persistence (including the movement-rate and stop-at-rank bounds, defaults for older settings files, and API bridge save rollback)
 - Round-5 surrender (delayed `/ff`, automatic F5 on surrender votes, second-half retry, log tailing/rotation)
 - API bridge (settings, bot control, window events, single-instance guard)
 - Unit tests for all components

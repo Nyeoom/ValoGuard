@@ -15,6 +15,7 @@ if str(ROOT / "src") not in sys.path:
 from riot import (  # noqa: E402
     Agent,
     Party,
+    PlayerMmr,
     PregameInfo,
     Presence,
     RiotRequestError,
@@ -25,6 +26,7 @@ from valoguard import ValoGuardBot  # noqa: E402
 PUUID = "256d1d36-2846-534c-a5ca-9e6ac1b23285"
 PARTY_ID = "3291577f-68e4-472f-aa8f-a03065ae8698"
 MATCH_ID = "8acd9f08-b651-41d3-bcad-449c3edf0c18"
+SEASON_ID = "d816f426-48ea-f052-117f-9697a155b319"
 
 CHAMBER = "22697a3d-45bf-8dd7-4fec-84a9e28c69d7"
 RAZE = "f94c3b30-42be-e959-889c-5aa313dba261"
@@ -93,6 +95,15 @@ def pregame_info(
     )
 
 
+def make_mmr(tier=15, ranked_rating=42, season_id=SEASON_ID, known=True):
+    return PlayerMmr(
+        tier=tier,
+        ranked_rating=ranked_rating,
+        season_id=season_id,
+        known=known,
+    )
+
+
 class FakeClient:
     """Scriptable stand-in for riot.RiotClient.
 
@@ -130,6 +141,10 @@ class FakeClient:
         self.select_script = []
         self.lock_error = None
         self.lock_script = []
+
+        self.mmr = make_mmr(tier=0, ranked_rating=0, season_id=SEASON_ID)
+        self.mmr_error = None
+        self.mmr_script = []
 
         self.calls = []
 
@@ -193,6 +208,11 @@ class FakeClient:
         self.calls.append(("lock_agent", match_id, agent_id))
         default = self.lock_error if self.lock_error else None
         return self._next(self.lock_script, default)
+
+    def get_mmr(self, current_season_id=None):
+        self.calls.append(("get_mmr", current_season_id))
+        default = self.mmr_error if self.mmr_error else self.mmr
+        return self._next(self.mmr_script, default)
 
     def call_names(self):
         return [call[0] for call in self.calls]
@@ -429,6 +449,8 @@ class BotHarness(unittest.TestCase):
         auto_lock_agent=True,
         auto_surrender=False,
         preferred_agent_id=None,
+        stop_at_rank=False,
+        stop_at_rank_tier=None,
         settings=None,
         client=None,
         **overrides,
@@ -438,20 +460,21 @@ class BotHarness(unittest.TestCase):
         n = self._spawn_count
         if settings is None:
             settings = SettingsStore(self.tmp_path / f"settings-{n}.json")
-            if (
-                auto_requeue
-                or not auto_lock_agent
-                or auto_surrender
-                or preferred_agent_id is not None
-            ):
-                settings.update(
-                    {
-                        "auto_requeue": auto_requeue,
-                        "auto_lock_agent": auto_lock_agent,
-                        "auto_surrender": auto_surrender,
-                        "preferred_agent_id": preferred_agent_id,
-                    }
-                )
+            updates = {}
+            if auto_requeue:
+                updates["auto_requeue"] = True
+            if not auto_lock_agent:
+                updates["auto_lock_agent"] = False
+            if auto_surrender:
+                updates["auto_surrender"] = True
+            if preferred_agent_id is not None:
+                updates["preferred_agent_id"] = preferred_agent_id
+            if stop_at_rank:
+                updates["stop_at_rank"] = True
+            if stop_at_rank_tier is not None:
+                updates["stop_at_rank_tier"] = stop_at_rank_tier
+            if updates:
+                settings.update(updates)
         if client is None:
             client = FakeClient(owned_agents=owned_agents)
         log_dir = Path(overrides.pop("log_dir", self.tmp_path / f"log-{n}"))

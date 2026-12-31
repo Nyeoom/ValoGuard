@@ -114,6 +114,8 @@ class MainApiTests(unittest.TestCase):
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
+                "stop_at_rank": False,
+                "stop_at_rank_tier": 3,
             },
         )
         # A fresh store over the same file sees the persisted values.
@@ -125,6 +127,8 @@ class MainApiTests(unittest.TestCase):
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
+                "stop_at_rank": False,
+                "stop_at_rank_tier": 3,
             },
         )
 
@@ -139,6 +143,24 @@ class MainApiTests(unittest.TestCase):
         self.assertFalse(bad["ok"])
         self.assertIn("movement_rate", bad["error"])
         self.assertEqual(bad["settings"]["movement_rate"], 175)
+
+    def test_save_settings_stop_at_rank(self):
+        path = self.tmp_path / "rank.json"
+        api = main.Api(store=SettingsStore(path))
+        result = api.save_settings(
+            {"stop_at_rank": True, "stop_at_rank_tier": 12}
+        )
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["settings"]["stop_at_rank"])
+        self.assertEqual(result["settings"]["stop_at_rank_tier"], 12)
+        self.assertEqual(SettingsStore(path).snapshot()["stop_at_rank_tier"], 12)
+        bad = api.save_settings({"stop_at_rank_tier": 1})
+        self.assertFalse(bad["ok"])
+        self.assertIn("stop_at_rank_tier", bad["error"])
+        self.assertEqual(bad["settings"]["stop_at_rank_tier"], 12)
+        bad_toggle = api.save_settings({"stop_at_rank": "yes"})
+        self.assertFalse(bad_toggle["ok"])
+        self.assertIn("stop_at_rank", bad_toggle["error"])
 
     def test_save_settings_auto_surrender(self):
         api = main.Api(store=self.make_store())

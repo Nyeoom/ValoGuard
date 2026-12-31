@@ -26,11 +26,15 @@ from riot import (
     RiotError,
     RiotRequestError,
     RiotUnavailable,
+    competitive_tier_name,
 )
 from settings import (
     MOVEMENT_RATE_DEFAULT,
     MOVEMENT_RATE_MAX,
     MOVEMENT_RATE_MIN,
+    STOP_AT_RANK_TIER_DEFAULT,
+    STOP_AT_RANK_TIER_MAX,
+    STOP_AT_RANK_TIER_MIN,
     SettingsStore,
 )
 
@@ -90,6 +94,7 @@ REQUEUE_RETRY_DELAYS = (2.0, 5.0, 10.0, 15.0)
 REQUEUE_RETRYABLE_STATUSES = frozenset({403, 408, 409, 423, 425, 429})
 REQUEUE_MAX_ATTEMPTS = len(REQUEUE_RETRY_DELAYS)
 AUTO_QUEUEING_GRACE_SECONDS = 15.0
+RANK_RETRY_SECONDS = 6.0
 
 GAME_PROCESS_NAME = "valorant-win64-shipping.exe"
 GAME_WINDOW_TITLE = "VALORANT"
@@ -149,6 +154,20 @@ MOVE_ACTIONS = (
     MoveAction("SHOOT RIGHT", ("d",), shots=3),
     MoveAction("JUMP SHOT FORWARD", ("w",), tap="space", shots=2),
     MoveAction("JUMP SHOT LEFT", ("a",), tap="space", shots=2),
+    MoveAction("JUMP SHOT RIGHT", ("d",), tap="space", shots=2),
+    MoveAction("JUMP SHOT BACKWARDS", ("s",), tap="space", shots=2),
+    MoveAction("JUMP STRAFE LEFT", ("a",), tap="space"),
+    MoveAction("JUMP BACKWARDS + LEFT", ("s", "a"), tap="space"),
+    MoveAction("SHOOT FORWARD + LEFT", ("w", "a"), shots=3),
+    MoveAction("JUMP STRAFE RIGHT", ("d",), tap="space"),
+    MoveAction("SHOOT FORWARD + RIGHT", ("w", "d"), shots=3),
+    MoveAction("JUMP BACKWARDS + RIGHT", ("s", "d"), tap="space"),
+    MoveAction("RELOAD STRAFE LEFT", ("a",), tap="r"),
+    MoveAction("SHOOT BACKWARDS + LEFT", ("s", "a"), shots=2),
+    MoveAction("RELOAD BACKWARDS", ("s",), tap="r"),
+    MoveAction("CROUCH WALK FORWARD", ("ctrl", "w")),
+    MoveAction("SHOOT BACKWARDS + RIGHT", ("s", "d"), shots=2),
+    MoveAction("CROUCH WALK BACKWARDS", ("ctrl", "s")),
 )
 
 
@@ -700,6 +719,12 @@ class ValoGuardBot:
         self._requeue_notice = None
         self._auto_queueing_until = 0.0
         self._last_queue_id = None
+        self._rank_checked_for_match = False
+        self._rank_check_failures = 0
+        self._rank_notice = None
+        self._stopped_at_rank = False
+        self._last_rank_tier = None
+        self._last_rank_name = None
 
         self._core_seen = False
         self._core_not_found = 0
@@ -833,6 +858,8 @@ class ValoGuardBot:
         else:
             self._on_menu_presence(now, presence, settings)
 
+        self._reconsider_rank_stop(now, settings)
+
         if (
             self._pending_requeue
             and self._effective_state in ("MENUS", "POSTGAME")
@@ -848,6 +875,12 @@ class ValoGuardBot:
         self._next_requeue_at = 0.0
         self._requeue_notice = None
         self._auto_queueing_until = 0.0
+        self._rank_checked_for_match = False
+        self._rank_check_failures = 0
+        self._rank_notice = None
+        self._stopped_at_rank = False
+        self._last_rank_tier = None
+        self._last_rank_name = None
         self._reset_surrender_state()
         self._reset_core_tracking()
         self._reset_movement_pattern()
@@ -1187,6 +1220,8 @@ class ValoGuardBot:
                 self._pending_requeue = False
                 self._requeue_attempts = 0
             self._requeue_notice = None
+            self._rank_notice = None
+            self._stopped_at_rank = False
             self._last_queue_id = presence.queue_id or self._last_queue_id
             self._emit_activity(
                 "IN QUEUE", self._queue_label(presence.queue_id or self._last_queue_id)
@@ -1206,10 +1241,25 @@ class ValoGuardBot:
         self._next_requeue_at = now
         self._requeue_notice = None
         self._auto_queueing_until = 0.0
+        self._rank_checked_for_match = False
+        self._rank_check_failures = 0
+        self._rank_notice = None
+        self._stopped_at_rank = False
+        self._last_rank_tier = None
+        self._last_rank_name = None
         queue_hint = self._last_queue_id or "unknown queue"
         if settings["auto_requeue"]:
             self._pending_requeue = True
-            self._log_status(f"Match ended - auto-requeue enabled ({queue_hint})")
+            stop_enabled, target_tier = self._stop_at_rank_config(settings)
+            if stop_enabled:
+                self._log_status(
+                    f"Match ended - auto-requeue enabled ({queue_hint}); "
+                    f"stop at {competitive_tier_name(target_tier)} or below"
+                )
+            else:
+                self._log_status(
+                    f"Match ended - auto-requeue enabled ({queue_hint})"
+                )
         else:
             self._log_status("Match ended - auto-requeue disabled; staying in lobby")
 
@@ -1220,7 +1270,9 @@ class ValoGuardBot:
                 "IN QUEUE", self._queue_label(presence.queue_id or self._last_queue_id)
             )
             return
-        if self._pending_requeue:
+        if self._rank_notice:
+            detail = self._rank_notice
+        elif self._pending_requeue:
             if settings["auto_requeue"]:
                 detail = (
                     "RETRYING REQUEUE"
@@ -1242,20 +1294,173 @@ class ValoGuardBot:
         self._emit_activity(label, detail)
 
     # ── auto-requeue ──
+    @staticmethod
+    def _stop_at_rank_config(settings):
+        """Return ``(enabled, target_tier)`` with the tier clamped to range."""
+        enabled = bool(settings.get("stop_at_rank", False))
+        raw = settings.get("stop_at_rank_tier", STOP_AT_RANK_TIER_DEFAULT)
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raw = STOP_AT_RANK_TIER_DEFAULT
+        target = min(STOP_AT_RANK_TIER_MAX, max(STOP_AT_RANK_TIER_MIN, raw))
+        return enabled, target
+
+    def _stop_requeue_for_rank(self, rank_name, target_tier, settings, now):
+        target_name = competitive_tier_name(target_tier)
+        self._pending_requeue = False
+        self._requeue_attempts = 0
+        self._rank_notice = None
+        self._stopped_at_rank = True
+        self._requeue_notice = f"STOPPED AT {rank_name.upper()}"
+        self._log_status(
+            f"Auto-requeue stopped: rank {rank_name} is at or below "
+            f"target {target_name}"
+        )
+        self._action_log("STOP AT RANK", f"{rank_name} <= {target_name}")
+        self._emit_passive_activity(settings, now=now)
+
+    def _reconsider_rank_stop(self, now, settings):
+        """React to live setting changes while auto-requeue is rank-stopped.
+
+        Lowering the target below the current rank (or disabling the stop)
+        resumes auto-requeueing without waiting for another match. Disabling
+        auto-requeue clears the stop notice; re-enabling it later evaluates
+        the rank again at the next match end.
+        """
+        if not self._stopped_at_rank:
+            return
+        if self._effective_state not in ("MENUS", "POSTGAME"):
+            return
+        if not settings["auto_requeue"]:
+            self._stopped_at_rank = False
+            self._requeue_notice = None
+            self._rank_notice = None
+            self._emit_passive_activity(settings, now=now)
+            return
+        enabled, target_tier = self._stop_at_rank_config(settings)
+        tier = self._last_rank_tier
+        still_stopped = (
+            enabled
+            and isinstance(tier, int)
+            and not isinstance(tier, bool)
+            and 3 <= tier <= target_tier
+        )
+        if still_stopped:
+            return
+        self._stopped_at_rank = False
+        self._pending_requeue = True
+        self._requeue_attempts = 0
+        self._next_requeue_at = now
+        self._requeue_notice = None
+        self._rank_notice = None
+        self._log_status("Rank stop no longer applies - auto-requeue resumed")
+        self._action_log("AUTO-REQUEUE", "rank stop lifted")
+        self._emit_passive_activity(settings, now=now)
+
+    def _handle_rank_check_failure(self, message, now, settings):
+        self._rank_check_failures += 1
+        if self._rank_check_failures == 1:
+            self._log_status(f"Rank check failed, requeue paused: {message}")
+        # Never queue blindly when the stop threshold is on and the rank is
+        # unknown: keep the requeue armed and retry the read-only lookup.
+        self._next_requeue_at = now + RANK_RETRY_SECONDS
+        self._rank_notice = "RANK CHECK FAILED - RETRYING"
+        self._emit_passive_activity(settings, now=now)
+        return False
+
+    def _rank_allows_requeue(self, now, settings):
+        """Apply the stop-at-rank gate before joining a queue.
+
+        Returns True when auto-requeue may proceed. When the current act's
+        competitive tier is at or below the configured target, the pending
+        requeue is cancelled and a STOPPED AT <RANK> notice is shown instead.
+        """
+        enabled, target_tier = self._stop_at_rank_config(settings)
+        if not enabled:
+            self._rank_notice = None
+            return True
+
+        if self._rank_checked_for_match:
+            tier = self._last_rank_tier
+            if (
+                isinstance(tier, int)
+                and not isinstance(tier, bool)
+                and tier >= 3
+                and tier <= target_tier
+            ):
+                self._stop_requeue_for_rank(
+                    self._last_rank_name or competitive_tier_name(tier),
+                    target_tier,
+                    settings,
+                    now,
+                )
+                return False
+            return True
+
+        try:
+            mmr = self._client.get_mmr()
+        except RiotError as exc:
+            return self._handle_rank_check_failure(str(exc), now, settings)
+        except Exception as exc:
+            return self._handle_rank_check_failure(
+                f"Unexpected error: {exc!r}", now, settings
+            )
+
+        if mmr is None or not getattr(mmr, "known", False):
+            return self._handle_rank_check_failure(
+                "Competitive rank could not be determined for the current act.",
+                now,
+                settings,
+            )
+
+        self._rank_checked_for_match = True
+        self._rank_check_failures = 0
+        self._rank_notice = None
+        self._last_rank_tier = mmr.tier if mmr.is_ranked else 0
+        self._last_rank_name = mmr.tier_name
+        target_name = competitive_tier_name(target_tier)
+        if mmr.is_ranked:
+            self._log_status(
+                f"Competitive rank: {mmr.label} "
+                f"(stop target: {target_name} or below)"
+            )
+            if mmr.tier <= target_tier:
+                self._stop_requeue_for_rank(
+                    mmr.tier_name, target_tier, settings, now
+                )
+                return False
+        else:
+            self._log_status(
+                f"Competitive rank: Unranked "
+                f"(stop target: {target_name} or below)"
+            )
+        return True
+
     def _process_requeue(self, now, settings):
         if not self._pending_requeue:
             return
         if not settings["auto_requeue"]:
             self._pending_requeue = False
             self._requeue_attempts = 0
+            self._rank_notice = None
             self._log_status("Auto-requeue disabled - staying in lobby")
             self._emit_passive_activity(settings, now=now)
             return
         if self._effective_state not in ("MENUS", "POSTGAME"):
             if self._effective_state in ("PREGAME", "INGAME", "QUEUEING"):
                 self._pending_requeue = False
+                self._rank_notice = None
             return
         if now < self._next_requeue_at:
+            if not self._rank_notice:
+                return
+            enabled, _target = self._stop_at_rank_config(settings)
+            if enabled:
+                return
+            # Stop-at-rank was turned off while a failed rank lookup was
+            # backing off; resume the requeue immediately.
+            self._rank_notice = None
+            self._next_requeue_at = now
+        if not self._rank_allows_requeue(now, settings):
             return
 
         try:
@@ -1289,6 +1494,8 @@ class ValoGuardBot:
         self._pending_requeue = False
         self._requeue_attempts = 0
         self._requeue_notice = None
+        self._rank_notice = None
+        self._stopped_at_rank = False
         self._auto_queueing_until = now + AUTO_QUEUEING_GRACE_SECONDS
         self._last_queue_id = queue_id
         self._action_log("AUTO-REQUEUE", queue_id)
