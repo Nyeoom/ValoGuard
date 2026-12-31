@@ -1,4 +1,4 @@
-"""Tests for anti-AFK movement gating, burst delivery and focus handling."""
+"""Tests for anti-AFK movement gating, actions, rates and focus handling."""
 
 import os
 import sys
@@ -6,6 +6,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -15,24 +16,23 @@ from riot import RiotRequestError, RiotUnavailable  # noqa: E402
 from vg_helpers import (  # noqa: E402
     MATCH_ID,
     BotHarness,
-    FakeFocus,
     FakeKeyboard,
-    FakeWindow,
-    FixedRng,
     ingame_presence,
     menus_presence,
     pregame_info,
     pregame_presence,
-    presence,
 )
 
 import valoguard  # noqa: E402
-from valoguard import ValoGuardBot  # noqa: E402
 
-# FixedRng(index=0) yields: action 0 (FORWARD), turn sign -, 400 counts left,
-# pause jitter 0 (6 seconds).
-DEFAULT_TURN = (-valoguard.MOVE_TURN_MIN_COUNTS, 0)
+# FixedRng(index=0) yields: first deck action FORWARD, turn sign -, turn band
+# (250, 700) at offset 0 (250 counts left), pause jitter 0 (6 seconds).
+DEFAULT_TURN = (-250, 0)
 DEFAULT_PAUSE = valoguard.MOVE_PAUSE_SECONDS
+
+
+def action_by_name(name):
+    return next(action for action in valoguard.MOVE_ACTIONS if action.name == name)
 
 
 class MovementTests(BotHarness):
@@ -80,6 +80,7 @@ class MovementTests(BotHarness):
         self.assertEqual(self.bot._action_count, 0)
         self.assertEqual(self.focus_helper.switches(), [])
         self.assertEqual(self.mouse.moves, [])
+        self.assertEqual(self.mouse.clicks, [])
         self.assertEqual(self.rng.randrange_calls, [])
 
     def test_movement_burst_press_hold_release_pause(self):
@@ -92,7 +93,7 @@ class MovementTests(BotHarness):
         self.assertEqual(self.bot._held_release_at, t0 + 2.0)
         self.assertEqual(self.bot._action_count, 1)
         self.assertRegex(self.log_text(), r"action: FORWARD -> 0")
-        self.assertEqual(self.rng.randrange_calls, [6, 2, 1401])
+        self.assertEqual(self.rng.randrange_calls, [2, 3, 451])
         self.assertEqual(self.mouse.moves, [DEFAULT_TURN])
         self.assertEqual(self.window.scripts.count("on_action()"), 1)
         self.assertEqual(
@@ -111,41 +112,82 @@ class MovementTests(BotHarness):
             self.keyboard.events, [("press", "w"), ("release", "w")]
         )
         self.assertEqual(self.bot._held_keys, [])
-        self.assertEqual(self.bot._next_move_at, t0 + 2.0 + DEFAULT_PAUSE)
-        self.assertEqual(self.rng.randrange_calls, [6, 2, 1401, 5])
+        self.assertEqual(
+            self.bot._next_move_at, t0 + 2.0 + DEFAULT_PAUSE
+        )
+        self.assertEqual(self.rng.randrange_calls, [2, 3, 451, 5])
 
         self.bot._movement_tick(t0 + 5.0)
         self.bot._movement_tick(t0 + 2.0 + DEFAULT_PAUSE - 0.001)
         self.assertEqual(len(self.keyboard.events), 2)
 
+        # Next burst uses a different combo from the shuffled deck.
         self.bot._movement_tick(t0 + 2.0 + DEFAULT_PAUSE)
         self.assertEqual(
             self.keyboard.events,
-            [("press", "w"), ("release", "w"), ("press", "w")],
+            [
+                ("press", "w"),
+                ("release", "w"),
+                ("press", "w"),
+                ("press", "a"),
+            ],
         )
-        self.assertEqual(self.bot._held_keys, ["w"])
-        self.assertEqual(self.bot._held_release_at, t0 + 4.0 + DEFAULT_PAUSE)
+        self.assertEqual(self.bot._held_keys, ["w", "a"])
+        self.assertEqual(
+            self.bot._held_release_at, t0 + 4.0 + DEFAULT_PAUSE
+        )
         self.assertEqual(self.bot._action_count, 2)
         self.assertEqual(self.window.scripts.count("on_action()"), 2)
-        self.assertRegex(self.log_text(), r"action: FORWARD -> 1")
+        self.assertRegex(self.log_text(), r"action: FORWARD \+ LEFT -> 1")
 
-    def test_rng_selects_action_key_and_turn_direction(self):
-        self.rng.index = 4  # MOVE_ACTIONS[4] == ("LEFT", ("a",))
+        # The diagonal combo releases in reverse order.
+        self.bot._movement_tick(t0 + 4.0 + DEFAULT_PAUSE)
+        self.assertEqual(
+            self.keyboard.events[-2:], [("release", "a"), ("release", "w")]
+        )
+        self.assertEqual(self.bot._held_keys, [])
+
+    def test_camera_turn_varies_direction_distance_and_never_three_same(self):
+        self.prepare()
+        signs = []
+        magnitudes = []
+        for index in range(48):
+            self.rng.index = index
+            self.bot._turn_camera()
+            dx, dy = self.mouse.moves[-1]
+            self.assertEqual(dy, 0)
+            self.assertNotEqual(dx, 0)
+            sign = 1 if dx > 0 else -1
+            magnitude = abs(dx)
+            self.assertTrue(
+                any(
+                    low <= magnitude <= high
+                    for low, high in valoguard.MOVE_TURN_BANDS
+                ),
+                magnitude,
+            )
+            signs.append(sign)
+            magnitudes.append(magnitude)
+        self.assertEqual(set(signs), {-1, 1})
+        self.assertGreater(len(set(magnitudes)), 1)
+        for first, second, third in zip(signs, signs[1:], signs[2:]):
+            self.assertFalse(first == second == third, signs)
+
+    def test_camera_turn_uses_band_and_offset_from_rng(self):
+        self.prepare()
+        self.rng.index = 4
+        self.bot._turn_camera()
+        # randrange(2) -> 0 (negative), randrange(3) -> 1 (600..1400),
+        # randrange(801) -> 4 => -(600 + 4) = -604.
+        self.assertEqual(self.mouse.moves, [(-604, 0)])
+
+    def test_diagonal_combo_presses_both_keys_and_releases_reverse(self):
         self.prepare()
         t0 = self.enter_ingame()
-        self.bot._movement_tick(t0)
-        self.assertEqual(self.keyboard.events, [("press", "a")])
-        self.assertEqual(self.bot._held_keys, ["a"])
-        self.assertEqual(self.mouse.moves, [(-404, 0)])
-        self.assertRegex(self.log_text(), r"action: LEFT -> 0")
-
-    def test_burst_turns_camera_and_uses_diagonal_combo(self):
-        self.rng.index = 1  # ("FORWARD + LEFT", ("w", "a")), positive turn
-        self.prepare()
-        t0 = self.enter_ingame()
+        self.bot._action_deck = [valoguard.MOVE_ACTIONS[1]]
 
         self.bot._movement_tick(t0)
-        self.assertEqual(self.mouse.moves, [(401, 0)])
+        self.assertEqual(self.mouse.moves, [DEFAULT_TURN])
         self.assertEqual(
             self.keyboard.events, [("press", "w"), ("press", "a")]
         )
@@ -153,7 +195,6 @@ class MovementTests(BotHarness):
         self.assertRegex(self.log_text(), r"action: FORWARD \+ LEFT -> 0")
 
         self.bot._movement_tick(t0 + 2.0)
-        # Keys are released in reverse order and the pause jitter is 1s.
         self.assertEqual(
             self.keyboard.events,
             [
@@ -163,16 +204,283 @@ class MovementTests(BotHarness):
                 ("release", "w"),
             ],
         )
-        self.assertEqual(self.bot._next_move_at, t0 + 2.0 + 7.0)
+        self.assertEqual(
+            self.bot._next_move_at, t0 + 2.0 + DEFAULT_PAUSE
+        )
+
+    def test_jump_action_taps_space_and_holds_movement(self):
+        self.prepare()
+        sleeps = []
+        self.bot._sleeper = sleeps.append
+        t0 = self.enter_ingame()
+        self.bot._action_deck = [action_by_name("JUMP FORWARD")]
+
+        self.bot._movement_tick(t0)
+        self.assertEqual(
+            self.keyboard.events,
+            [
+                ("press", "w"),
+                ("press", "space"),
+                ("release", "space"),
+            ],
+        )
+        self.assertEqual(sleeps, [valoguard.MOVE_TAP_HOLD_SECONDS])
+        self.assertEqual(self.bot._held_keys, ["w"])
+        self.assertEqual(self.mouse.clicks, [])
+        self.assertRegex(self.log_text(), r"action: JUMP FORWARD -> 0")
+
+        self.bot._movement_tick(t0 + 2.0)
+        self.assertEqual(
+            self.keyboard.events[-1], ("release", "w")
+        )
+        self.assertEqual(self.bot._held_keys, [])
+
+    def test_shooting_action_clicks_while_moving(self):
+        self.prepare()
+        sleeps = []
+        self.bot._sleeper = sleeps.append
+        t0 = self.enter_ingame()
+        self.bot._action_deck = [action_by_name("SHOOT FORWARD")]
+
+        self.bot._movement_tick(t0)
+        self.assertEqual(self.keyboard.events, [("press", "w")])
+        self.assertEqual(self.mouse.clicks, ["left", "left", "left"])
+        self.assertEqual(
+            sleeps,
+            [
+                valoguard.MOVE_SHOT_INTERVAL_SECONDS,
+                valoguard.MOVE_SHOT_INTERVAL_SECONDS,
+            ],
+        )
+        self.assertEqual(self.bot._held_keys, ["w"])
+        self.assertIsNone(self.bot._movement_error_detail)
+        self.assertRegex(self.log_text(), r"action: SHOOT FORWARD -> 0")
+
+    def test_jump_shot_action_jumps_then_shoots(self):
+        self.prepare()
+        sleeps = []
+        self.bot._sleeper = sleeps.append
+        t0 = self.enter_ingame()
+        self.bot._action_deck = [action_by_name("JUMP SHOT LEFT")]
+
+        self.bot._movement_tick(t0)
+        self.assertEqual(
+            self.keyboard.events,
+            [
+                ("press", "a"),
+                ("press", "space"),
+                ("release", "space"),
+            ],
+        )
+        self.assertEqual(self.mouse.clicks, ["left", "left"])
+        self.assertEqual(
+            sleeps,
+            [
+                valoguard.MOVE_TAP_HOLD_SECONDS,
+                valoguard.MOVE_SHOT_INTERVAL_SECONDS,
+            ],
+        )
+        self.assertEqual(self.bot._held_keys, ["a"])
 
     def test_mouse_failure_does_not_break_movement(self):
         self.mouse.error = RuntimeError("mouse input failed")
         self.prepare()
         t0 = self.enter_ingame()
+        self.bot._action_deck = [action_by_name("JUMP SHOT FORWARD")]
         self.bot._movement_tick(t0)
-        self.assertEqual(self.keyboard.events, [("press", "w")])
+        self.assertEqual(
+            self.keyboard.events,
+            [
+                ("press", "w"),
+                ("press", "space"),
+                ("release", "space"),
+            ],
+        )
         self.assertEqual(self.bot._held_keys, ["w"])
         self.assertIsNone(self.bot._movement_error_detail)
+
+    def test_action_deck_varies_actions_and_avoids_repeats(self):
+        self.prepare()
+        size = len(valoguard.MOVE_ACTIONS)
+        actions = [self.bot._choose_action() for _ in range(size * 4)]
+        for start in range(0, len(actions), size):
+            cycle = actions[start : start + size]
+            self.assertEqual(len({action.name for action in cycle}), size)
+        self.assertEqual(
+            {action.direction for action in actions},
+            {"forward", "backwards", "left", "right"},
+        )
+        self.assertTrue(any(action.tap == "space" for action in actions))
+        self.assertTrue(any(action.shots > 0 for action in actions))
+        for first, second, third in zip(actions, actions[1:], actions[2:]):
+            self.assertFalse(
+                first.direction == second.direction == third.direction
+            )
+        # The deck anti-repeat logic never picks the exact same key combo twice
+        # in a row whenever the remaining deck has another option.
+        repeats = sum(
+            1
+            for first, second in zip(actions, actions[1:])
+            if first.keys == second.keys
+        )
+        self.assertEqual(repeats, 0)
+
+    def test_action_choice_blocks_same_keys_and_third_same_direction(self):
+        self.prepare()
+        forward = valoguard.MoveAction("FORWARD", ("w",))
+        jump_forward = valoguard.MoveAction(
+            "JUMP FORWARD", ("w",), tap="space"
+        )
+        forward_left = valoguard.MoveAction(
+            "FORWARD + LEFT", ("w", "a")
+        )
+        backwards = valoguard.MoveAction("BACKWARDS", ("s",))
+        strafe_left = valoguard.MoveAction("STRAFE LEFT", ("a",))
+
+        # Same keys as the last action are skipped even if the item is first.
+        self.bot._last_action = forward
+        self.bot._recent_directions = ["forward"]
+        self.bot._action_deck = [jump_forward, backwards]
+        self.assertEqual(self.bot._choose_action().name, "BACKWARDS")
+
+        # Two forwards in a row make every forward action temporarily blocked.
+        self.bot._last_action = forward
+        self.bot._recent_directions = ["forward", "forward"]
+        self.bot._action_deck = [
+            forward_left,
+            jump_forward,
+            backwards,
+            strafe_left,
+        ]
+        chosen = self.bot._choose_action()
+        self.assertEqual(chosen.name, "BACKWARDS")
+        self.assertEqual(chosen.direction, "backwards")
+
+        # After a non-forward burst, forward movement is allowed again but the
+        # just-used key combo still is not repeated immediately.
+        self.bot._last_action = backwards
+        self.bot._recent_directions = ["forward", "backwards"]
+        self.bot._action_deck = [backwards, jump_forward, strafe_left]
+        chosen = self.bot._choose_action()
+        self.assertEqual(chosen.name, "JUMP FORWARD")
+
+        # If every remaining deck card is blocked, a fresh allowed action is
+        # used instead and the blocked card stays queued for later.
+        blocked = valoguard.MoveAction(
+            "JUMP FORWARD", ("w",), tap="space"
+        )
+        self.bot._last_action = forward
+        self.bot._recent_directions = ["forward", "forward"]
+        self.bot._action_deck = [blocked]
+        chosen = self.bot._choose_action()
+        self.assertNotEqual(chosen.keys, forward.keys)
+        self.assertNotEqual(chosen.direction, "forward")
+        self.assertEqual(self.bot._action_deck, [blocked])
+
+    def test_movement_rate_200_scales_pause_down(self):
+        self.prepare()
+        self.store.update({"movement_rate": 200})
+        t0 = self.enter_ingame()
+
+        self.bot._movement_tick(t0)
+        self.bot._movement_tick(t0 + 2.0)
+        self.assertEqual(
+            self.keyboard.events, [("press", "w"), ("release", "w")]
+        )
+        # Raw pause is 6 seconds at index 0; 200% => 3 seconds.
+        self.assertEqual(self.bot._next_move_at, t0 + 5.0)
+
+        self.bot._movement_tick(t0 + 4.999)
+        self.assertEqual(len(self.keyboard.events), 2)
+        self.bot._movement_tick(t0 + 5.0)
+        self.assertEqual(
+            self.keyboard.events[-2:], [("press", "w"), ("press", "a")]
+        )
+        self.assertEqual(self.bot._action_count, 2)
+
+    def test_movement_rate_50_scales_pause_up(self):
+        self.prepare()
+        self.store.update({"movement_rate": 50})
+        t0 = self.enter_ingame()
+
+        self.bot._movement_tick(t0)
+        self.bot._movement_tick(t0 + 2.0)
+        # 6 seconds at 50% => 12 seconds.
+        self.assertEqual(self.bot._next_move_at, t0 + 14.0)
+
+        self.bot._movement_tick(t0 + 13.999)
+        self.assertEqual(len(self.keyboard.events), 2)
+        self.bot._movement_tick(t0 + 14.0)
+        self.assertEqual(
+            self.keyboard.events[-2:], [("press", "w"), ("press", "a")]
+        )
+
+    def test_movement_rate_change_applies_live_to_current_pause(self):
+        self.prepare()
+        t0 = self.enter_ingame()
+
+        self.bot._movement_tick(t0)
+        self.bot._movement_tick(t0 + 2.0)
+        self.assertEqual(self.bot._next_move_at, t0 + 2.0 + 6.0)
+
+        # Speeding up mid-pause pulls the next burst forward.
+        self.store.update({"movement_rate": 200})
+        self.bot._movement_tick(t0 + 3.0)
+        self.assertEqual(self.bot._next_move_at, t0 + 2.0 + 3.0)
+
+        self.bot._movement_tick(t0 + 4.9)
+        self.assertEqual(len(self.keyboard.events), 2)
+        self.bot._movement_tick(t0 + 5.0)
+        self.assertEqual(self.bot._held_keys, ["w", "a"])
+
+        # Slowing down while keys are held scales the following pause.
+        self.store.update({"movement_rate": 50})
+        self.bot._movement_tick(t0 + 7.0)
+        self.assertEqual(self.bot._held_keys, [])
+        self.assertEqual(self.bot._next_move_at, t0 + 7.0 + 12.0)
+
+    def test_lowering_movement_rate_mid_pause_extends_wait(self):
+        self.prepare()
+        t0 = self.enter_ingame()
+
+        self.bot._movement_tick(t0)
+        self.bot._movement_tick(t0 + 2.0)
+        self.assertEqual(self.bot._next_move_at, t0 + 8.0)
+
+        self.store.update({"movement_rate": 50})
+        self.bot._movement_tick(t0 + 3.0)
+        self.assertEqual(self.bot._next_move_at, t0 + 14.0)
+
+        self.bot._movement_tick(t0 + 8.0)
+        self.assertEqual(len(self.keyboard.events), 2)
+        self.bot._movement_tick(t0 + 14.0)
+        self.assertEqual(
+            self.keyboard.events[-2:], [("press", "w"), ("press", "a")]
+        )
+
+    def test_invalid_movement_rate_values_are_clamped_or_defaulted(self):
+        self.prepare()
+        cases = [
+            (999, 200.0),
+            (-5, 50.0),
+            (0, 50.0),
+            (150, 150.0),
+            ("fast", 100.0),
+            (None, 100.0),
+            (True, 100.0),
+            (float("nan"), 100.0),
+        ]
+        for raw, expected in cases:
+            self.bot.settings = SimpleNamespace(
+                snapshot=lambda raw=raw: {"movement_rate": raw}
+            )
+            self.assertEqual(self.bot._movement_rate(), expected, raw)
+
+        def broken_snapshot():
+            raise RuntimeError("settings unavailable")
+
+        self.bot.settings = SimpleNamespace(snapshot=broken_snapshot)
+        self.assertEqual(self.bot._movement_rate(), 100.0)
 
     def test_movement_cycle_while_game_unfocused(self):
         self.prepare()
@@ -220,9 +528,14 @@ class MovementTests(BotHarness):
         self.bot._movement_tick(t0 + 2.0 + DEFAULT_PAUSE)
         self.assertEqual(
             self.keyboard.events,
-            [("press", "w"), ("release", "w"), ("press", "w")],
+            [
+                ("press", "w"),
+                ("release", "w"),
+                ("press", "w"),
+                ("press", "a"),
+            ],
         )
-        self.assertEqual(self.bot._held_keys, ["w"])
+        self.assertEqual(self.bot._held_keys, ["w", "a"])
         self.assertEqual(self.focus_helper.foreground, 101)
         self.assertEqual(self.bot._action_count, 2)
 
@@ -253,6 +566,7 @@ class MovementTests(BotHarness):
         # No key or mouse motion is sent so nothing lands in the other app.
         self.assertEqual(self.keyboard.events, [])
         self.assertEqual(self.mouse.moves, [])
+        self.assertEqual(self.mouse.clicks, [])
         self.assertEqual(self.focus_helper.foreground, 202)
         self.assertEqual(self.bot._action_count, 0)
         self.assertEqual(self.bot._held_keys, [])
@@ -326,16 +640,19 @@ class MovementTests(BotHarness):
                 super().press(key)
 
         keyboard = FailSecondPress()
-        res = self.spawn(keyboard=keyboard, rng=FixedRng(index=1))
+        res = self.spawn(keyboard=keyboard)
         res.focus_helper.foreground = 202
         res.client.presence = ingame_presence()
         res.client.core_match_id = MATCH_ID
         res.bot._poll_state(self.clock.now)
+        res.bot._action_deck = [valoguard.MOVE_ACTIONS[1]]
         t0 = self.clock.now
         res.bot._movement_tick(t0)
 
         # First key rolled back, focus restored, error recorded, retry later.
-        self.assertEqual(res.keyboard.events, [("press", "w"), ("release", "w")])
+        self.assertEqual(
+            res.keyboard.events, [("press", "w"), ("release", "w")]
+        )
         self.assertEqual(res.bot._held_keys, [])
         self.assertEqual(res.focus_helper.foreground, 202)
         self.assertEqual(
@@ -356,8 +673,12 @@ class MovementTests(BotHarness):
             1,
         )
 
-        # Next attempt with a working keyboard clears the error.
+        # Next attempt with a working keyboard clears the error. Reset the
+        # anti-repeat history so the same diagonal combo can be queued again.
         res.bot._keyboard = FakeKeyboard()
+        res.bot._last_action = None
+        res.bot._recent_directions = []
+        res.bot._action_deck = [valoguard.MOVE_ACTIONS[1]]
         res.bot._movement_tick(t0 + valoguard.MOVE_ERROR_RETRY_SECONDS)
         self.assertEqual(res.bot._held_keys, ["w", "a"])
         self.assertIsNone(res.bot._movement_error_detail)
@@ -396,9 +717,14 @@ class MovementTests(BotHarness):
         self.bot._tick(t0 + 2.0 + DEFAULT_PAUSE)
         self.assertEqual(
             self.keyboard.events,
-            [("press", "w"), ("release", "w"), ("press", "w")],
+            [
+                ("press", "w"),
+                ("release", "w"),
+                ("press", "w"),
+                ("press", "a"),
+            ],
         )
-        self.assertEqual(self.bot._held_keys, ["w"])
+        self.assertEqual(self.bot._held_keys, ["w", "a"])
 
         # Recovery clears the retrying state and restores the normal label.
         self.client.core_error = None
@@ -541,9 +867,10 @@ class MovementTests(BotHarness):
         self.keyboard.release_error = None
         self.bot._movement_tick(t0 + 2.0 + DEFAULT_PAUSE)
         self.assertEqual(
-            self.keyboard.events, [("press", "w"), ("press", "w")]
+            self.keyboard.events,
+            [("press", "w"), ("press", "w"), ("press", "a")],
         )
-        self.assertEqual(self.bot._held_keys, ["w"])
+        self.assertEqual(self.bot._held_keys, ["w", "a"])
         self.assertIsNone(self.bot._movement_error_detail)
 
     def test_stop_releases_held_keys_immediately(self):
@@ -618,6 +945,43 @@ class GameWindowFocusTests(unittest.TestCase):
         mouse._loaded = True
         mouse._mouse_event = None
         self.assertFalse(mouse.move_relative(100, 0))
+        self.assertFalse(mouse.click("left"))
+
+    def test_mouse_controller_click_sends_down_and_up(self):
+        calls = []
+
+        def fake_mouse_event(flags, dx, dy, data, extra):
+            calls.append((flags, dx, dy, data, extra))
+
+        mouse = valoguard.MouseController()
+        mouse._loaded = True
+        mouse._mouse_event = fake_mouse_event
+
+        self.assertTrue(mouse.click())
+        self.assertEqual(
+            calls,
+            [
+                (mouse._MOUSEEVENTF_LEFTDOWN, 0, 0, 0, None),
+                (mouse._MOUSEEVENTF_LEFTUP, 0, 0, 0, None),
+            ],
+        )
+        calls.clear()
+        self.assertTrue(mouse.click("right"))
+        self.assertEqual(
+            calls,
+            [
+                (mouse._MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, None),
+                (mouse._MOUSEEVENTF_RIGHTUP, 0, 0, 0, None),
+            ],
+        )
+        self.assertFalse(mouse.click("middle"))
+
+        def broken_mouse_event(*_args):
+            raise OSError("mouse unavailable")
+
+        mouse._mouse_event = broken_mouse_event
+        self.assertFalse(mouse.click("left"))
+        self.assertFalse(mouse.move_relative(10, 0))
 
     def test_restore_window_uses_attach_thread_input_fallback(self):
         class FakeUser32:

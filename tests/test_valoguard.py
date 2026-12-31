@@ -331,9 +331,27 @@ class LoggingAndEmissionTests(BotHarness):
         self.assertEqual(bot._last_activity, ("LOBBY", "WAITING FOR MATCH"))
 
     def test_legacy_helpers(self):
+        actions = valoguard.MOVE_ACTIONS
         self.assertEqual(
-            [keys for _, keys in valoguard.MOVE_ACTIONS],
-            [("w",), ("w", "a"), ("w", "d"), ("s",), ("a",), ("d",)],
+            [action.keys for action in actions[:8]],
+            [
+                ("w",),
+                ("w", "a"),
+                ("w", "d"),
+                ("s",),
+                ("s", "a"),
+                ("s", "d"),
+                ("a",),
+                ("d",),
+            ],
+        )
+        self.assertEqual(len({action.name for action in actions}), len(actions))
+        self.assertTrue(all(action.keys for action in actions))
+        self.assertTrue(any(action.tap == "space" for action in actions))
+        self.assertTrue(any(action.shots > 0 for action in actions))
+        self.assertEqual(
+            {action.direction for action in actions},
+            {"forward", "backwards", "left", "right"},
         )
         self.assertEqual(valoguard.move(99), "ERROR: Index out of range")
         calls = []
@@ -2401,7 +2419,7 @@ class SurrenderTests(BotHarness):
 
         # Auto-F5 also yields any held burst first.
         res.bot._movement_tick(1003.0 + valoguard.MOVE_PAUSE_SECONDS)
-        self.assertEqual(res.bot._held_keys, ["w"])
+        self.assertEqual(res.bot._held_keys, ["w", "a"])
         self.assertEqual(res.focus_helper.foreground, 101)
         res.keyboard.events.clear()
         res.focus_helper.calls.clear()
@@ -2412,6 +2430,7 @@ class SurrenderTests(BotHarness):
         self.assertEqual(
             res.keyboard.events,
             [
+                ("release", "a"),
                 ("release", "w"),
                 ("press_and_release", "f5"),
             ],

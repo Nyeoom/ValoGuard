@@ -265,12 +265,19 @@ class FakeMouse:
 
     def __init__(self):
         self.moves = []
+        self.clicks = []
         self.error = None
 
     def move_relative(self, dx, dy):
         if self.error is not None:
             raise self.error
         self.moves.append((dx, dy))
+        return True
+
+    def click(self, button="left"):
+        if self.error is not None:
+            raise self.error
+        self.clicks.append(button)
         return True
 
 

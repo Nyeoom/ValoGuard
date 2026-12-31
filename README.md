@@ -31,7 +31,8 @@ Never get AFK penalties again by using ValoGuard, the best anti-AFK optimized fo
 
 - [x] Valorant-themed native GUI (frameless, non-resizable)
 - [x] Real-time session timer and action counter
-- [x] Continuous anti-AFK movement, even while VALORANT is in the background or minimized
+- [x] Continuous anti-AFK movement, even while VALORANT is in the background or minimized — varied directions, strafes, diagonals, jumps and shooting
+- [x] Adjustable movement rate slider (50%–200%) in a scrollable settings menu, applied live while the bot runs
 - [x] Auto-requeue toggle (continue queuing after current match ends)
 - [x] Agent auto-lock (choose a specific agent to lock, or random owned agent, with automatic fallback if taken/unowned)
 - [x] Optional round-5 surrender (sends `/ff` at round 5, votes yes with F5, retries at the second half if the vote fails)
@@ -49,22 +50,24 @@ The settings menu (gear icon) lets you configure:
 | Setting | Default | Description |
 |---------|---------|-------------|
 | **Auto-requeue** | `false` | Choose whether the bot continues queuing after the current match ends. Enabled only when the bot was INGAME at match end. |
+| **Movement Rate** | `100` | Slider from `50` to `200` (%). Controls how often anti-AFK bursts run: `100%` pauses 6–10 seconds between bursts, `200%` halves the pause (3–5s), and `50%` doubles it (12–20s). Applies live to the running bot. |
 | **Agent Lock** | `true` | Automatically lock an agent during agent select so the match doesn't dodge. |
 | **Target Agent** | `null` (Random) | Pick a specific agent to lock first, or leave on **Random (Any Owned)**. If your chosen agent is already taken or not owned, ValoGuard automatically falls back to a random available owned agent. |
 | **Round‑5 Surrender** | `false` | Opt-in. Send `/ff` to team chat at the start of round 5, automatically press **F5** (yes) whenever a surrender vote opens, and retry `/ff` at the start of the second half if the round-5 vote did not pass. |
 
-Each setting shows an explicit **ON/OFF** label next to its switch. Settings are saved atomically at `%APPDATA%\ValoGuard\settings.json` (fallback `~/.config/valoguard/settings.json` on Linux/macOS). The file contains:
+Each toggle shows an explicit **ON/OFF** label next to its switch, and the movement slider shows the current percentage and resulting pause range. The settings menu scrolls with the mouse wheel, touch or keyboard, while the **BACK** button and save status stay fixed and reachable at the bottom. Settings are saved atomically at `%APPDATA%\ValoGuard\settings.json` (fallback `~/.config/valoguard/settings.json` on Linux/macOS). The file contains:
 
 ```json
 {
   "auto_requeue": false,
   "auto_lock_agent": true,
   "auto_surrender": false,
-  "preferred_agent_id": null
+  "preferred_agent_id": null,
+  "movement_rate": 100
 }
 ```
 
-Existing settings files that predate `auto_surrender` load with it set to `false`.
+Existing settings files that predate newer options load missing keys with their defaults (`auto_surrender: false`, `movement_rate: 100`).
 
 ## How each feature works
 
@@ -93,7 +96,13 @@ Existing settings files that predate `auto_surrender` load with it set to `false
 ### Movement keys / background operation
 
 - Movement keys are only sent while a live match is confirmed through Riot's core-game endpoint (`INGAME` + `_core_live_ok`). Keys are never sent in the lobby, agent select, or post-game screens.
-- Anti-AFK runs continuously even when VALORANT is in the background or minimized. Each burst turns the camera by a small random amount, holds a random movement combo (`W`, `W+A`, `W+D`, `S`, `A`, `D`) for 2 seconds, releases the keys, then pauses for a random 6–10 seconds. Turning before each burst and using diagonals keeps the character from repeatedly walking into the same wall or corner.
+- Anti-AFK runs continuously even when VALORANT is in the background or minimized.
+- **Varied actions**: each burst turns the camera by a varied random angle (mixing small adjustments with wider turns, never three turns in the same direction in a row), then holds a movement action for 2 seconds before releasing the keys.
+  - The shuffled action deck has 18 actions: forward, backwards, left/right strafes, forward/backwards diagonals, jumps (`SPACE`), short left-click shooting bursts, and combined jump-shots.
+  - Every action moves the character (jumping or shooting is combined with movement), and the deck is reshuffled each cycle so the same few actions are not repeated.
+  - Anti-repeat rules skip an action with the same movement keys as the previous burst and never allow the same travel direction three bursts in a row, so the character does not keep pushing into the same wall or corner.
+- **Adjustable rate**: after each burst the bot pauses for a jittered 6–10 seconds at `100%` movement rate. The **Movement Rate** slider scales that pause inversely (`50%` = 12–20s, `200%` = 3–5s) and rescales the current pause live when changed while the bot is running.
+- **Shooting / jumping**: shooting uses relative left-click mouse events while VALORANT is focused for the burst; jumps tap and release `SPACE` during the burst. Both are ignored safely if mouse input is unavailable.
 - While VALORANT is in the background, it stays focused for the entire press → hold → release burst (sending key-down and restoring focus immediately does not produce real in-game movement). The previously focused window is restored when the keys are released, and is left untouched during the pause.
 - If a VALORANT window exists but cannot be focused, the burst is skipped (and logged once) so keys and mouse motion never land in an unrelated application. Anti-AFK resumes automatically once the window can be focused.
 - If the Riot API has a transient failure after a match was already confirmed live, anti-AFK keeps running and the activity line shows `ANTI-AFK ACTIVE - API RETRYING` instead of stopping. A confirmed match end (core-game 404) still pauses and releases keys immediately.
@@ -146,7 +155,8 @@ The test suite covers:
 - Bot state machine (start/stop, lifecycle)
 - Auto-requeue behavior (enabled/disabled, retries, empty/partial mutation responses, edge cases)
 - Agent lock logic (preferred agent fallback, random selection, waiting, edge cases)
-- Movement gating and background input delivery (burst focus hold/restore, camera turns, movement combos, core-game liveness and API retry, anti-AFK)
+- Movement gating and background input delivery (burst focus hold/restore, varied camera turns and movement actions, jumps/shooting, shuffled deck anti-repeat, adjustable movement rate and live rate changes, core-game liveness and API retry, anti-AFK)
+- Settings validation and persistence (including the movement-rate bounds and default for older settings files)
 - Round-5 surrender (delayed `/ff`, automatic F5 on surrender votes, second-half retry, log tailing/rotation)
 - API bridge (settings, bot control, window events, single-instance guard)
 - Unit tests for all components

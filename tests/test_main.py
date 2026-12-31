@@ -113,6 +113,7 @@ class MainApiTests(unittest.TestCase):
                 "auto_lock_agent": False,
                 "auto_surrender": False,
                 "preferred_agent_id": None,
+                "movement_rate": 100,
             },
         )
         # A fresh store over the same file sees the persisted values.
@@ -123,8 +124,21 @@ class MainApiTests(unittest.TestCase):
                 "auto_lock_agent": False,
                 "auto_surrender": False,
                 "preferred_agent_id": None,
+                "movement_rate": 100,
             },
         )
+
+    def test_save_settings_movement_rate(self):
+        path = self.tmp_path / "rate.json"
+        api = main.Api(store=SettingsStore(path))
+        result = api.save_settings({"movement_rate": 175})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["settings"]["movement_rate"], 175)
+        self.assertEqual(SettingsStore(path).snapshot()["movement_rate"], 175)
+        bad = api.save_settings({"movement_rate": 500})
+        self.assertFalse(bad["ok"])
+        self.assertIn("movement_rate", bad["error"])
+        self.assertEqual(bad["settings"]["movement_rate"], 175)
 
     def test_save_settings_auto_surrender(self):
         api = main.Api(store=self.make_store())

@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import re
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
 
 try:
@@ -25,7 +27,12 @@ from riot import (
     RiotRequestError,
     RiotUnavailable,
 )
-from settings import SettingsStore
+from settings import (
+    MOVEMENT_RATE_DEFAULT,
+    MOVEMENT_RATE_MAX,
+    MOVEMENT_RATE_MIN,
+    SettingsStore,
+)
 
 
 def default_log_dir():
@@ -54,13 +61,19 @@ LOG_FILE = os.path.join(LOG_DIR, "log.txt")
 RUN_SECONDS = 4800  # 80 minutes
 MOVE_HOLD_SECONDS = 2.0
 MOVE_PAUSE_SECONDS = 6.0
-MOVE_PAUSE_JITTER_STEPS = 4  # pause = 6..10 seconds between bursts
+MOVE_PAUSE_JITTER_STEPS = 4  # pause = 6..10 seconds at 100% movement rate
 MOVE_ERROR_RETRY_SECONDS = 2.0
 MOVE_FOCUS_RETRY_SECONDS = 2.0
+MOVE_SHOT_INTERVAL_SECONDS = 0.12
+MOVE_TAP_HOLD_SECONDS = 0.08
 # Relative mouse counts used to turn the camera before each movement burst so
-# the character never keeps walking into the same wall or spawn barrier.
-MOVE_TURN_MIN_COUNTS = 400
-MOVE_TURN_MAX_COUNTS = 1800
+# the character never keeps walking into the same wall or spawn barrier. The
+# bands mix small adjustments with wider turns to cover more of the room.
+MOVE_TURN_BANDS = (
+    (250, 700),
+    (600, 1400),
+    (1200, 2600),
+)
 LISTENER_LOOP_DELAY = 0.2
 
 STATE_POLL_INTERVAL = 1.0
@@ -93,18 +106,50 @@ ROUND_ENDED_RE = re.compile(r"OnRoundEnded for round '(\d+)'")
 VOTE_REQUEST_RE = re.compile(r"Requesting new vote ([A-Za-z0-9_]+)")
 VOTE_BINDINGS_RE = re.compile(r"Setting vote input bindings enabled to ([01])")
 
-# Every burst is a horizontal movement combo. Pressing jump alone does not
-# move the character, and moving in a single straight line can leave the bot
-# pushing against a wall; the camera is turned before each burst and diagonals
-# slide along walls.
-MOVE_ACTIONS = [
-    ("FORWARD", ("w",)),
-    ("FORWARD + LEFT", ("w", "a")),
-    ("FORWARD + RIGHT", ("w", "d")),
-    ("BACKWARDS", ("s",)),
-    ("LEFT", ("a",)),
-    ("RIGHT", ("d",)),
-]
+@dataclass(frozen=True)
+class MoveAction:
+    """One anti-AFK burst: keys held for the burst plus optional jump/shots."""
+
+    name: str
+    keys: tuple[str, ...]
+    tap: str | None = None
+    shots: int = 0
+
+    @property
+    def direction(self):
+        held = set(self.keys)
+        if "w" in held:
+            return "forward"
+        if "s" in held:
+            return "backwards"
+        if "a" in held:
+            return "left"
+        return "right"
+
+
+# Every burst moves (so it never wastes time jumping in place), and the deck
+# mixes strafes, diagonals, jumps and shooting so the character keeps changing
+# direction instead of walking into the same wall.
+MOVE_ACTIONS = (
+    MoveAction("FORWARD", ("w",)),
+    MoveAction("FORWARD + LEFT", ("w", "a")),
+    MoveAction("FORWARD + RIGHT", ("w", "d")),
+    MoveAction("BACKWARDS", ("s",)),
+    MoveAction("BACKWARDS + LEFT", ("s", "a")),
+    MoveAction("BACKWARDS + RIGHT", ("s", "d")),
+    MoveAction("STRAFE LEFT", ("a",)),
+    MoveAction("STRAFE RIGHT", ("d",)),
+    MoveAction("JUMP FORWARD", ("w",), tap="space"),
+    MoveAction("JUMP BACKWARDS", ("s",), tap="space"),
+    MoveAction("JUMP LEFT", ("a",), tap="space"),
+    MoveAction("JUMP RIGHT", ("d",), tap="space"),
+    MoveAction("SHOOT FORWARD", ("w",), shots=3),
+    MoveAction("SHOOT BACKWARDS", ("s",), shots=2),
+    MoveAction("SHOOT LEFT", ("a",), shots=3),
+    MoveAction("SHOOT RIGHT", ("d",), shots=3),
+    MoveAction("JUMP SHOT FORWARD", ("w",), tap="space", shots=2),
+    MoveAction("JUMP SHOT LEFT", ("a",), tap="space", shots=2),
+)
 
 
 class RequeueError(Exception):
@@ -175,11 +220,11 @@ def write_to_global(message):
 
 def move(index):
     try:
-        action, keys = MOVE_ACTIONS[index]
+        action = MOVE_ACTIONS[index]
     except IndexError:
         return "ERROR: Index out of range"
-    perform_movement(keys)
-    return action
+    perform_movement(action.keys)
+    return action.name
 
 
 # ── Window focus delivery ────────────────────────────────────────────────────
@@ -423,9 +468,17 @@ class GameWindowFocus:
 
 
 class MouseController:
-    """Send relative mouse motion to the foreground window (camera turn)."""
+    """Send relative mouse motion and clicks to the foreground window."""
 
     _MOUSEEVENTF_MOVE = 0x0001
+    _MOUSEEVENTF_LEFTDOWN = 0x0002
+    _MOUSEEVENTF_LEFTUP = 0x0004
+    _MOUSEEVENTF_RIGHTDOWN = 0x0008
+    _MOUSEEVENTF_RIGHTUP = 0x0010
+    _BUTTON_FLAGS = {
+        "left": (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP),
+        "right": (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP),
+    }
 
     def __init__(self):
         self._loaded = False
@@ -465,6 +518,20 @@ class MouseController:
         except Exception:
             return False
 
+    def click(self, button="left"):
+        mouse_event = self._load()
+        if mouse_event is None:
+            return False
+        flags = self._BUTTON_FLAGS.get(button)
+        if flags is None:
+            return False
+        try:
+            mouse_event(flags[0], 0, 0, 0, None)
+            mouse_event(flags[1], 0, 0, 0, None)
+            return True
+        except Exception:
+            return False
+
 
 _UNSET = object()
 
@@ -475,20 +542,24 @@ class ValoGuardBot:
 
     Movement is only sent while a live match is confirmed (presence ``INGAME``
     plus Riot's core-game endpoint; transient core-game API errors keep the
-    live state once confirmed). Each anti-AFK burst turns the camera slightly,
-    holds a movement combo for ``MOVE_HOLD_SECONDS``, then pauses for
-    6-10 seconds with jitter. When VALORANT is in the background it stays
-    focused for the entire burst (pressing and releasing a key while
-    unfocused does not move the character), and the previously focused window
-    is restored when the keys are released. This keeps movement real enough
-    to satisfy AFK detection without blocking the user's other apps.
+    live state once confirmed). Each anti-AFK burst turns the camera by a
+    varied random amount, holds a movement combo for ``MOVE_HOLD_SECONDS``
+    (sometimes with a jump and/or a short burst of shots), then pauses for a
+    jittered 6-10 seconds at the default 100% movement rate. Actions are drawn
+    from a shuffled deck with anti-repeat rules over the last action and
+    recent travel direction so the character keeps varying its movement.
+    When VALORANT is in the background it stays focused for the entire burst
+    (pressing and releasing a key while unfocused does not move the
+    character), and the previously focused window is restored when the keys
+    are released. This keeps movement real enough to satisfy AFK detection
+    without blocking the user's other apps.
     """
 
     def __init__(
         self,
         settings=None,
         client_factory=None,
-        keyboard_module=None,
+        keyboard_module=_UNSET,
         window=None,
         log_dir=None,
         clock=None,
@@ -500,7 +571,9 @@ class ValoGuardBot:
     ):
         self.settings = settings if settings is not None else SettingsStore()
         self._client_factory = client_factory or RiotClient
-        self._keyboard = keyboard if keyboard_module is None else keyboard_module
+        self._keyboard = (
+            keyboard if keyboard_module is _UNSET else keyboard_module
+        )
         self._window = window
         self._log_dir = log_dir if log_dir is not None else LOG_DIR
         self._clock = clock or time.monotonic
@@ -643,9 +716,13 @@ class ValoGuardBot:
         self._focus_token = None
         self._held_release_at = 0.0
         self._next_move_at = 0.0
+        self._pause_started_at = 0.0
+        self._pause_raw_seconds = 0.0
+        self._pause_rate = float(MOVEMENT_RATE_DEFAULT)
         self._action_count = 0
         self._movement_error_detail = None
         self._focus_warning_logged = False
+        self._reset_movement_pattern()
 
         self._game_log_identity = None
         self._game_log_offset = 0
@@ -773,6 +850,13 @@ class ValoGuardBot:
         self._auto_queueing_until = 0.0
         self._reset_surrender_state()
         self._reset_core_tracking()
+        self._reset_movement_pattern()
+
+    def _reset_movement_pattern(self):
+        self._action_deck = []
+        self._last_action = None
+        self._recent_directions = []
+        self._recent_turn_signs = []
 
     def _reset_core_tracking(self):
         self._core_seen = False
@@ -1613,26 +1697,129 @@ class ValoGuardBot:
         if self._movement_allowed():
             self._emit_activity("IN-GAME", self._movement_error_detail)
 
+    def _movement_rate(self):
+        """Return the user's movement rate (percent), clamped to the valid range."""
+        try:
+            value = self.settings.snapshot().get(
+                "movement_rate", MOVEMENT_RATE_DEFAULT
+            )
+        except Exception:
+            value = MOVEMENT_RATE_DEFAULT
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            value = MOVEMENT_RATE_DEFAULT
+        return min(
+            float(MOVEMENT_RATE_MAX),
+            max(float(MOVEMENT_RATE_MIN), float(value)),
+        )
+
+    def _schedule_pause(self, now, raw_seconds):
+        rate = self._movement_rate()
+        self._pause_started_at = now
+        self._pause_raw_seconds = raw_seconds
+        self._pause_rate = rate
+        self._next_move_at = now + raw_seconds * 100.0 / rate
+
+    def _apply_live_movement_rate(self):
+        """Rescale the current pause if the movement-rate slider changed."""
+        if self._pause_raw_seconds <= 0:
+            return
+        rate = self._movement_rate()
+        if rate != self._pause_rate:
+            self._pause_rate = rate
+            self._next_move_at = (
+                self._pause_started_at + self._pause_raw_seconds * 100.0 / rate
+            )
+
+    def _next_pause_raw(self):
+        return MOVE_PAUSE_SECONDS + self._rng.randrange(
+            MOVE_PAUSE_JITTER_STEPS + 1
+        )
+
     def _turn_camera(self):
-        """Turn by a randomized horizontal angle before a movement burst."""
+        """Turn by a varied random horizontal angle before a movement burst."""
         mouse = self._mouse
         if mouse is None:
             return
-        sign = 1 if self._rng.randrange(2) else -1
-        span = MOVE_TURN_MAX_COUNTS - MOVE_TURN_MIN_COUNTS + 1
-        dx = sign * (MOVE_TURN_MIN_COUNTS + self._rng.randrange(span))
+        if (
+            len(self._recent_turn_signs) >= 2
+            and self._recent_turn_signs[-1] == self._recent_turn_signs[-2]
+        ):
+            # Never spin the same way three bursts in a row.
+            sign = -self._recent_turn_signs[-1]
+        else:
+            sign = 1 if self._rng.randrange(2) else -1
+        self._recent_turn_signs = (self._recent_turn_signs + [sign])[-2:]
+        low, high = MOVE_TURN_BANDS[
+            self._rng.randrange(len(MOVE_TURN_BANDS))
+        ]
+        dx = sign * (low + self._rng.randrange(high - low + 1))
         try:
             mouse.move_relative(dx, 0)
         except Exception:
             pass
 
-    def _next_pause_seconds(self):
-        return MOVE_PAUSE_SECONDS + self._rng.randrange(
-            MOVE_PAUSE_JITTER_STEPS + 1
+    def _click_mouse(self):
+        mouse = self._mouse
+        if mouse is None:
+            return
+        try:
+            mouse.click("left")
+        except Exception:
+            pass
+
+    def _is_repetitive_action(self, action):
+        if self._last_action is not None and action.keys == self._last_action.keys:
+            return True
+        return (
+            len(self._recent_directions) >= 2
+            and self._recent_directions[-1] == action.direction
+            and self._recent_directions[-2] == action.direction
         )
+
+    def _refill_action_deck(self):
+        deck = list(MOVE_ACTIONS)
+        self._rng.shuffle(deck)
+        self._action_deck = deck
+
+    def _choose_action(self):
+        """Draw the next action from a shuffled deck without repeats."""
+        if not self._action_deck:
+            self._refill_action_deck()
+        chosen_index = None
+        for index, action in enumerate(self._action_deck):
+            if not self._is_repetitive_action(action):
+                chosen_index = index
+                break
+        if chosen_index is None:
+            # Every remaining deck card is temporarily blocked by the
+            # anti-repeat rules; draw from the full deck so the rules still
+            # hold and the blocked cards stay queued for later.
+            candidates = [
+                action
+                for action in MOVE_ACTIONS
+                if not self._is_repetitive_action(action)
+            ]
+            if candidates:
+                action = candidates[
+                    self._rng.randrange(len(candidates))
+                ]
+            else:  # pragma: no cover - impossible with the current deck
+                action = self._action_deck.pop(0)
+        else:
+            action = self._action_deck.pop(chosen_index)
+        self._last_action = action
+        self._recent_directions = (
+            self._recent_directions + [action.direction]
+        )[-2:]
+        return action
 
     def _begin_move_burst(self, now):
         """Start one anti-AFK burst and keep VALORANT focused while keys are held."""
+        self._pause_raw_seconds = 0.0
         keyboard_module = self._require_keyboard()
         token, proceed, game_found = self._focus_game_window()
         if not proceed:
@@ -1644,16 +1831,25 @@ class ValoGuardBot:
             self._next_move_at = now + MOVE_FOCUS_RETRY_SECONDS
             return False
 
-        index = self._rng.randrange(len(MOVE_ACTIONS))
-        action, keys = MOVE_ACTIONS[index]
+        action = self._choose_action()
         pressed = []
         self._focus_token = token
         try:
             if game_found:
                 self._turn_camera()
-            for key in keys:
+            for key in action.keys:
                 keyboard_module.press(key)
                 pressed.append(key)
+            if action.tap:
+                keyboard_module.press(action.tap)
+                try:
+                    self._sleeper(MOVE_TAP_HOLD_SECONDS)
+                finally:
+                    keyboard_module.release(action.tap)
+            for shot in range(action.shots):
+                if shot:
+                    self._sleeper(MOVE_SHOT_INTERVAL_SECONDS)
+                self._click_mouse()
         except Exception:
             # Roll back any partially pressed keys and restore focus.
             for key in reversed(pressed):
@@ -1671,7 +1867,7 @@ class ValoGuardBot:
             self._movement_error_detail = None
         action_index = self._action_count
         self._action_count += 1
-        self._action_log(action, str(action_index))
+        self._action_log(action.name, str(action_index))
         self._emit_js("on_action()")
         return True
 
@@ -1712,9 +1908,7 @@ class ValoGuardBot:
             if not self._held_keys:
                 return
             self._release_held_keys()
-            self._next_move_at = max(
-                self._next_move_at, now + MOVE_PAUSE_SECONDS
-            )
+            self._schedule_pause(now, MOVE_PAUSE_SECONDS)
 
     def _movement_tick(self, now):
         live = self._movement_allowed()
@@ -1727,10 +1921,11 @@ class ValoGuardBot:
                     interrupted = not live
                     self._release_held_keys()
                     if interrupted:
-                        self._next_move_at = now + MOVE_PAUSE_SECONDS
+                        self._schedule_pause(now, MOVE_PAUSE_SECONDS)
                     else:
-                        self._next_move_at = now + self._next_pause_seconds()
+                        self._schedule_pause(now, self._next_pause_raw())
                 return
+            self._apply_live_movement_rate()
             if not live or now < self._next_move_at:
                 return
 

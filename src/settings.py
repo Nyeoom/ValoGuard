@@ -18,6 +18,12 @@ _UUID_RE = re.compile(
 
 _BOOL_KEYS = frozenset({"auto_requeue", "auto_lock_agent", "auto_surrender"})
 
+# Movement rate is a percentage of the base anti-AFK pace: 100% pauses 6-10s
+# after each burst, 200% pauses half as long, 50% twice as long.
+MOVEMENT_RATE_MIN = 50
+MOVEMENT_RATE_MAX = 200
+MOVEMENT_RATE_DEFAULT = 100
+
 # Auto-requeue is opt-in because unwanted re-queues lead to agent-select dodges.
 # Auto-locking is on by default so a manually started queue does not dodge either.
 # preferred_agent_id=None locks a random owned agent; a UUID targets that agent.
@@ -29,6 +35,7 @@ DEFAULT_SETTINGS = {
     "auto_lock_agent": True,
     "auto_surrender": False,
     "preferred_agent_id": None,
+    "movement_rate": MOVEMENT_RATE_DEFAULT,
 }
 
 
@@ -48,6 +55,18 @@ def _validate_value(key: str, value):
     if key in _BOOL_KEYS:
         if not isinstance(value, bool):
             raise SettingsError(f"Setting '{key}' must be true or false.")
+        return value
+    if key == "movement_rate":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise SettingsError(
+                "Setting 'movement_rate' must be a whole number between "
+                f"{MOVEMENT_RATE_MIN} and {MOVEMENT_RATE_MAX}."
+            )
+        if value < MOVEMENT_RATE_MIN or value > MOVEMENT_RATE_MAX:
+            raise SettingsError(
+                "Setting 'movement_rate' must be between "
+                f"{MOVEMENT_RATE_MIN} and {MOVEMENT_RATE_MAX}."
+            )
         return value
     if key == "preferred_agent_id":
         if value is None:

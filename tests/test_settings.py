@@ -14,6 +14,9 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from settings import (  # noqa: E402
     DEFAULT_SETTINGS,
+    MOVEMENT_RATE_DEFAULT,
+    MOVEMENT_RATE_MAX,
+    MOVEMENT_RATE_MIN,
     SettingsError,
     SettingsStore,
     default_settings_path,
@@ -24,7 +27,14 @@ from settings import (  # noqa: E402
 class SettingsValidationTests(unittest.TestCase):
     def test_defaults(self):
         self.assertEqual(
-            DEFAULT_SETTINGS, {"auto_requeue": False, "auto_lock_agent": True, "auto_surrender": False, "preferred_agent_id": None}
+            DEFAULT_SETTINGS,
+            {
+                "auto_requeue": False,
+                "auto_lock_agent": True,
+                "auto_surrender": False,
+                "preferred_agent_id": None,
+                "movement_rate": 100,
+            },
         )
 
     def test_validate_accepts_known_booleans(self):
@@ -55,6 +65,21 @@ class SettingsValidationTests(unittest.TestCase):
         self.assertEqual(
             validate_updates({"auto_surrender": True}), {"auto_surrender": True}
         )
+
+    def test_movement_rate_defaults_and_bounds(self):
+        self.assertEqual(MOVEMENT_RATE_DEFAULT, 100)
+        self.assertEqual(DEFAULT_SETTINGS["movement_rate"], 100)
+        self.assertEqual((MOVEMENT_RATE_MIN, MOVEMENT_RATE_MAX), (50, 200))
+        for value in (50, 100, 125, 175, 200):
+            self.assertEqual(
+                validate_updates({"movement_rate": value}),
+                {"movement_rate": value},
+            )
+
+    def test_movement_rate_rejects_invalid_values(self):
+        for bad in (0, 49, 201, -100, 100.0, 100.5, "100", None, True, False, [], {}):
+            with self.assertRaises(SettingsError):
+                validate_updates({"movement_rate": bad})
 
 
 
@@ -95,11 +120,29 @@ class SettingsStoreTests(unittest.TestCase):
     def test_update_persists_and_reloads(self):
         store = SettingsStore(self.path)
         saved = store.update({"auto_requeue": True})
-        self.assertEqual(saved, {"auto_requeue": True, "auto_lock_agent": True, "auto_surrender": False, "preferred_agent_id": None})
+        self.assertEqual(
+            saved,
+            {
+                "auto_requeue": True,
+                "auto_lock_agent": True,
+                "auto_surrender": False,
+                "preferred_agent_id": None,
+                "movement_rate": 100,
+            },
+        )
         self.assertEqual(store.snapshot(), saved)
 
         raw = json.loads(self.path.read_text(encoding="utf-8"))
-        self.assertEqual(raw, {"auto_requeue": True, "auto_lock_agent": True, "auto_surrender": False, "preferred_agent_id": None})
+        self.assertEqual(
+            raw,
+            {
+                "auto_requeue": True,
+                "auto_lock_agent": True,
+                "auto_surrender": False,
+                "preferred_agent_id": None,
+                "movement_rate": 100,
+            },
+        )
 
         reloaded = SettingsStore(self.path)
         self.assertEqual(reloaded.snapshot(), saved)
@@ -110,7 +153,14 @@ class SettingsStoreTests(unittest.TestCase):
         store.update({"auto_requeue": True})
         store.update({"auto_lock_agent": False})
         self.assertEqual(
-            store.snapshot(), {"auto_requeue": True, "auto_lock_agent": False, "auto_surrender": False, "preferred_agent_id": None}
+            store.snapshot(),
+            {
+                "auto_requeue": True,
+                "auto_lock_agent": False,
+                "auto_surrender": False,
+                "preferred_agent_id": None,
+                "movement_rate": 100,
+            },
         )
 
     def test_failed_validation_does_not_change_state_or_file(self):
@@ -124,7 +174,16 @@ class SettingsStoreTests(unittest.TestCase):
         before = self.path.read_text(encoding="utf-8")
         with self.assertRaises(SettingsError):
             store.update({"auto_requeue": False, "unknown": True})
-        self.assertEqual(store.snapshot(), {"auto_requeue": True, "auto_lock_agent": True, "auto_surrender": False, "preferred_agent_id": None})
+        self.assertEqual(
+            store.snapshot(),
+            {
+                "auto_requeue": True,
+                "auto_lock_agent": True,
+                "auto_surrender": False,
+                "preferred_agent_id": None,
+                "movement_rate": 100,
+            },
+        )
         self.assertEqual(self.path.read_text(encoding="utf-8"), before)
 
     def test_snapshot_is_a_copy(self):
@@ -155,7 +214,14 @@ class SettingsStoreTests(unittest.TestCase):
         )
         store = SettingsStore(self.path)
         self.assertEqual(
-            store.snapshot(), {"auto_requeue": False, "auto_lock_agent": False, "auto_surrender": False, "preferred_agent_id": None}
+            store.snapshot(),
+            {
+                "auto_requeue": False,
+                "auto_lock_agent": False,
+                "auto_surrender": False,
+                "preferred_agent_id": None,
+                "movement_rate": 100,
+            },
         )
         self.assertIn("auto_requeue", store.load_error)
 
@@ -164,7 +230,14 @@ class SettingsStoreTests(unittest.TestCase):
         self.path.write_text(json.dumps({"auto_requeue": True}), encoding="utf-8")
         store = SettingsStore(self.path)
         self.assertEqual(
-            store.snapshot(), {"auto_requeue": True, "auto_lock_agent": True, "auto_surrender": False, "preferred_agent_id": None}
+            store.snapshot(),
+            {
+                "auto_requeue": True,
+                "auto_lock_agent": True,
+                "auto_surrender": False,
+                "preferred_agent_id": None,
+                "movement_rate": 100,
+            },
         )
         self.assertIsNone(store.load_error)
 
@@ -175,7 +248,14 @@ class SettingsStoreTests(unittest.TestCase):
         store.update({"auto_requeue": True})
         reloaded = SettingsStore(self.path)
         self.assertEqual(
-            reloaded.snapshot(), {"auto_requeue": True, "auto_lock_agent": True, "auto_surrender": False, "preferred_agent_id": None}
+            reloaded.snapshot(),
+            {
+                "auto_requeue": True,
+                "auto_lock_agent": True,
+                "auto_surrender": False,
+                "preferred_agent_id": None,
+                "movement_rate": 100,
+            },
         )
         self.assertIsNone(reloaded.load_error)
 
@@ -252,6 +332,35 @@ class SettingsStoreTests(unittest.TestCase):
         reloaded = SettingsStore(self.path)
         self.assertTrue(reloaded.snapshot()["auto_surrender"])
         self.assertIsNone(reloaded.load_error)
+
+    def test_movement_rate_persists_and_old_files_default_100(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(
+            json.dumps(
+                {
+                    "auto_requeue": False,
+                    "auto_lock_agent": True,
+                    "auto_surrender": False,
+                    "preferred_agent_id": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        old_store = SettingsStore(self.path)
+        self.assertEqual(old_store.snapshot()["movement_rate"], 100)
+        self.assertIsNone(old_store.load_error)
+
+        saved = old_store.update({"movement_rate": 175})
+        self.assertEqual(saved["movement_rate"], 175)
+        reloaded = SettingsStore(self.path)
+        self.assertEqual(reloaded.snapshot()["movement_rate"], 175)
+        self.assertIsNone(reloaded.load_error)
+
+        # Out-of-range values in a hand-edited file fall back to the default.
+        self.path.write_text(json.dumps({"movement_rate": 999}), encoding="utf-8")
+        fallback = SettingsStore(self.path)
+        self.assertEqual(fallback.snapshot()["movement_rate"], 100)
+        self.assertIn("movement_rate", fallback.load_error or "")
 
     def test_preferred_agent_id_persists_and_clears(self):
         jett = "add6443a-41bd-e414-f6ad-e58d267f4e95"

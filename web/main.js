@@ -1,8 +1,13 @@
+const MOVEMENT_RATE_MIN = 50;
+const MOVEMENT_RATE_MAX = 200;
+const MOVEMENT_RATE_STEP = 1;
+const MOVEMENT_RATE_SAVE_DELAY_MS = 180;
 const DEFAULT_SETTINGS = {
   auto_requeue: false,
   auto_lock_agent: true,
   auto_surrender: false,
   preferred_agent_id: null,
+  movement_rate: 100,
 };
 const BOOL_SETTING_KEYS = ["auto_requeue", "auto_lock_agent", "auto_surrender"];
 const TOGGLE_IDS = {
@@ -24,10 +29,16 @@ let botRunning = false;
 let botActivity = null;
 
 let settings = { ...DEFAULT_SETTINGS };
+let persistedSettings = { ...DEFAULT_SETTINGS };
 let availableAgents = [];
 let agentNameById = {};
 let settingsOpen = false;
 let savingSettings = false;
+let saveInFlight = false;
+let pendingUpdates = {};
+let pendingOrder = [];
+let movementRateDraft = null;
+let movementRateTimer = null;
 let bridgeReady = false;
 let bridgeAttempts = 0;
 
@@ -174,6 +185,30 @@ function update_status(running) {
 }
 
 // ── Settings overlay ─────────────────────────────────────────────────────────
+function clampMovementRate(raw) {
+  const numeric = Number(raw);
+  if (!Number.isFinite(numeric)) return DEFAULT_SETTINGS.movement_rate;
+  const snapped =
+    Math.round(numeric / MOVEMENT_RATE_STEP) * MOVEMENT_RATE_STEP;
+  return Math.min(
+    MOVEMENT_RATE_MAX,
+    Math.max(MOVEMENT_RATE_MIN, snapped),
+  );
+}
+
+function formatPauseSeconds(value) {
+  const rounded = Math.round(value * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+// Mirrors the backend base pause (6-10s at 100% movement rate).
+function movementPauseRange(rate) {
+  const safeRate = clampMovementRate(rate);
+  const min = (6 * 100) / safeRate;
+  const max = (10 * 100) / safeRate;
+  return `${formatPauseSeconds(min)}-${formatPauseSeconds(max)}s`;
+}
+
 function normalizeSettings(raw) {
   const next = { ...DEFAULT_SETTINGS };
   if (raw && typeof raw === "object") {
@@ -185,6 +220,12 @@ function normalizeSettings(raw) {
       next.preferred_agent_id = cleaned || null;
     } else if (raw.preferred_agent_id === null) {
       next.preferred_agent_id = null;
+    }
+    if (
+      typeof raw.movement_rate === "number" &&
+      Number.isFinite(raw.movement_rate)
+    ) {
+      next.movement_rate = clampMovementRate(raw.movement_rate);
     }
   }
   return next;
@@ -247,6 +288,26 @@ function renderSettings() {
     }
   }
 
+  const rate = clampMovementRate(settings.movement_rate);
+  const pauseRange = movementPauseRange(rate);
+  const slider = document.getElementById("movement-rate");
+  if (slider) {
+    slider.value = String(rate);
+    const fill =
+      ((rate - MOVEMENT_RATE_MIN) /
+        (MOVEMENT_RATE_MAX - MOVEMENT_RATE_MIN)) *
+      100;
+    slider.style.setProperty("--fill", `${fill}%`);
+    slider.setAttribute(
+      "aria-valuetext",
+      `${rate}% - pauses ${pauseRange} between bursts`,
+    );
+  }
+  const rateValue = document.getElementById("movement-rate-value");
+  if (rateValue) rateValue.textContent = `${rate}%`;
+  const ratePause = document.getElementById("movement-rate-pause");
+  if (ratePause) ratePause.textContent = pauseRange;
+
   const select = document.getElementById("select-agent");
   if (select) {
     const desired = settings.preferred_agent_id || "";
@@ -271,6 +332,17 @@ function renderSettings() {
   renderActivity();
 }
 
+function updateSettingsScrollHint() {
+  const scroller = document.getElementById("settings-scroll");
+  const hint = document.getElementById("settings-scroll-hint");
+  if (!scroller || !hint) return;
+  const overflowing = scroller.scrollHeight > scroller.clientHeight + 1;
+  const atBottom =
+    scroller.scrollTop + scroller.clientHeight >=
+    scroller.scrollHeight - 2;
+  hint.classList.toggle("is-visible", overflowing && !atBottom);
+}
+
 function openSettings() {
   settingsOpen = true;
   const panel = document.getElementById("settings-panel");
@@ -281,6 +353,12 @@ function openSettings() {
     gear.setAttribute("aria-expanded", "true");
   }
   renderSettings();
+  const scroller = document.getElementById("settings-scroll");
+  if (scroller) scroller.scrollTop = 0;
+  updateSettingsScrollHint();
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(updateSettingsScrollHint);
+  }
   const first = document.getElementById("toggle-requeue");
   if (first && typeof first.focus === "function") {
     try {
@@ -312,46 +390,138 @@ function toggleSettings() {
   else openSettings();
 }
 
-async function saveSettingUpdate(key, nextValue) {
+function queueSettingUpdate(key, nextValue) {
   if (!Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key)) return;
-  if (savingSettings) return;
-
-  const previous = settings[key];
   settings = { ...settings, [key]: nextValue };
+  pendingUpdates[key] = nextValue;
+  if (!pendingOrder.includes(key)) pendingOrder.push(key);
   savingSettings = true;
   renderSettings();
   setSettingsStatus("Saving...", "muted");
+  processSaveQueue();
+}
 
-  let response = null;
-  try {
-    response = await callApi("save_settings", { [key]: nextValue });
-  } catch (err) {
-    response = {
-      ok: false,
-      error: err && err.message ? err.message : "Could not save settings.",
-    };
-  }
-
-  savingSettings = false;
-  if (response && response.ok) {
-    settings = normalizeSettings(response.settings);
-    setSettingsStatus("Saved", "ok");
-  } else {
-    settings = { ...settings, [key]: previous };
-    const message = (response && response.error) || "Could not save settings.";
-    setSettingsStatus("Not saved - " + message, "error");
-  }
+async function processSaveQueue() {
+  if (saveInFlight) return;
+  saveInFlight = true;
+  savingSettings = true;
   renderSettings();
+  try {
+    while (pendingOrder.length > 0) {
+      const keys = pendingOrder;
+      pendingOrder = [];
+      const updates = {};
+      for (const key of keys) {
+        if (Object.prototype.hasOwnProperty.call(pendingUpdates, key)) {
+          updates[key] = pendingUpdates[key];
+          delete pendingUpdates[key];
+        }
+      }
+      if (Object.keys(updates).length === 0) continue;
+
+      setSettingsStatus("Saving...", "muted");
+      let response = null;
+      try {
+        response = await callApi("save_settings", updates);
+      } catch (err) {
+        response = {
+          ok: false,
+          error: err && err.message ? err.message : "Could not save settings.",
+        };
+      }
+
+      if (response && response.ok) {
+        const fallback = { ...persistedSettings, ...updates };
+        const server = normalizeSettings(
+          response.settings && typeof response.settings === "object"
+            ? response.settings
+            : fallback,
+        );
+        persistedSettings = server;
+        const desired = { ...server };
+        for (const key of pendingOrder) desired[key] = settings[key];
+        if (movementRateDraft !== null) {
+          desired.movement_rate = movementRateDraft;
+        }
+        settings = desired;
+        if (pendingOrder.length === 0 && movementRateDraft === null) {
+          setSettingsStatus("Saved", "ok");
+        }
+      } else {
+        const message =
+          (response && response.error) || "Could not save settings.";
+        let hadNewer = false;
+        const reverted = { ...settings };
+        for (const key of keys) {
+          if (Object.prototype.hasOwnProperty.call(pendingUpdates, key)) {
+            hadNewer = true;
+            continue;
+          }
+          if (key === "movement_rate" && movementRateDraft !== null) {
+            hadNewer = true;
+            continue;
+          }
+          reverted[key] = persistedSettings[key];
+        }
+        settings = reverted;
+        if (!hadNewer) {
+          setSettingsStatus("Not saved - " + message, "error");
+        }
+      }
+      renderSettings();
+    }
+  } finally {
+    saveInFlight = false;
+    savingSettings = false;
+    renderSettings();
+  }
 }
 
-async function toggleSetting(key) {
+function saveSettingUpdate(key, nextValue) {
+  queueSettingUpdate(key, nextValue);
+}
+
+function previewMovementRate(raw) {
+  const value = clampMovementRate(raw);
+  movementRateDraft = value;
+  settings = { ...settings, movement_rate: value };
+  setSettingsStatus("Saving...", "muted");
+  renderSettings();
+  if (movementRateTimer) clearTimeout(movementRateTimer);
+  movementRateTimer = setTimeout(() => {
+    movementRateTimer = null;
+    commitMovementRate();
+  }, MOVEMENT_RATE_SAVE_DELAY_MS);
+}
+
+function commitMovementRate() {
+  if (movementRateTimer) {
+    clearTimeout(movementRateTimer);
+    movementRateTimer = null;
+  }
+  if (movementRateDraft === null) return;
+  const value = movementRateDraft;
+  movementRateDraft = null;
+  queueSettingUpdate("movement_rate", value);
+}
+
+function onMovementRateInput(raw) {
+  previewMovementRate(raw);
+}
+
+function onMovementRateChange(raw) {
+  previewMovementRate(raw);
+  commitMovementRate();
+}
+
+function toggleSetting(key) {
   if (!BOOL_SETTING_KEYS.includes(key)) return;
-  await saveSettingUpdate(key, !settings[key]);
+  saveSettingUpdate(key, !settings[key]);
 }
 
-async function selectPreferredAgent(value) {
+function selectPreferredAgent(value) {
   const normalized = value ? String(value).trim().toLowerCase() : null;
-  await saveSettingUpdate("preferred_agent_id", normalized);
+  saveSettingUpdate("preferred_agent_id", normalized);
 }
 
 async function loadAgents() {
@@ -378,6 +548,7 @@ async function loadSettings() {
     const response = await callApi("get_settings");
     if (response && response.ok) {
       settings = normalizeSettings(response.settings);
+      persistedSettings = { ...settings };
       renderSettings();
       if (response.warning) {
         setSettingsStatus("Warning - " + response.warning, "error");
@@ -398,7 +569,15 @@ function initUi() {
       closeSettings();
     }
   });
+  const scroller = document.getElementById("settings-scroll");
+  if (scroller) {
+    scroller.addEventListener("scroll", updateSettingsScrollHint, {
+      passive: true,
+    });
+  }
+  window.addEventListener("resize", updateSettingsScrollHint);
   renderSettings();
+  updateSettingsScrollHint();
 }
 
 function attachBridge() {
