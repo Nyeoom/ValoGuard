@@ -95,6 +95,7 @@ REQUEUE_RETRYABLE_STATUSES = frozenset({403, 408, 409, 423, 425, 429})
 REQUEUE_MAX_ATTEMPTS = len(REQUEUE_RETRY_DELAYS)
 AUTO_QUEUEING_GRACE_SECONDS = 15.0
 RANK_RETRY_SECONDS = 6.0
+RANK_MAX_FAILURES = 3
 
 GAME_PROCESS_NAME = "valorant-win64-shipping.exe"
 GAME_WINDOW_TITLE = "VALORANT"
@@ -1410,8 +1411,14 @@ class ValoGuardBot:
         self._rank_check_failures += 1
         if self._rank_check_failures == 1:
             self._log_status(f"Rank check failed, requeue paused: {message}")
-        # Never queue blindly when the stop threshold is on and the rank is
-        # unknown: keep the requeue armed and retry the read-only lookup.
+        if self._rank_check_failures >= RANK_MAX_FAILURES:
+            self._log_status(
+                f"Rank check unavailable ({self._rank_check_failures} attempts) "
+                "- queueing without rank check"
+            )
+            self._rank_notice = None
+            self._next_requeue_at = now
+            return True
         self._next_requeue_at = now + RANK_RETRY_SECONDS
         self._rank_notice = "RANK CHECK FAILED - RETRYING"
         self._emit_passive_activity(settings, now=now)

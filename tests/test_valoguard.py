@@ -1764,6 +1764,35 @@ class RankStopTests(BotHarness):
             res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY")
         )
 
+    def test_persistent_rank_error_eventually_allows_requeue(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        client, bot = res.client, res.bot
+        client.mmr_error = RiotRequestError(
+            "bad RSO claims", status=400, code="BAD_CLAIMS"
+        )
+        self.start_match_and_end(res)
+        self.assertEqual(len(client.calls_named("get_mmr")), 1)
+        self.assertEqual(client.calls_named("join_queue"), [])
+
+        self.clock.advance(valoguard.RANK_RETRY_SECONDS)
+        bot._poll_state(self.clock.now)
+        self.assertEqual(len(client.calls_named("get_mmr")), 2)
+        self.assertEqual(client.calls_named("join_queue"), [])
+
+        self.clock.advance(valoguard.RANK_RETRY_SECONDS)
+        bot._poll_state(self.clock.now)
+        self.assertEqual(len(client.calls_named("get_mmr")), 3)
+        self.assertEqual(
+            client.calls_named("join_queue"), [("join_queue", PARTY_ID)]
+        )
+        self.assertIn(
+            "Rank check unavailable (3 attempts) - queueing without rank check",
+            self.log_text(res.log_dir),
+        )
+        self.assertFalse(bot._pending_requeue)
+
     def test_rank_fetch_error_then_rank_at_target_stops(self):
         res = self.spawn(
             auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15

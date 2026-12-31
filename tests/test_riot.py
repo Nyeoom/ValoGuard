@@ -1243,6 +1243,32 @@ class RiotClientTests(unittest.TestCase):
         self.assertEqual(calls["n"], 2)
         self.assertEqual(self.token_calls, 2)
 
+    def test_bad_claims_refreshes_rso_token_and_retries(self):
+        client = self.make_client()
+        self.token_sequence = [("access-old", "ent-old"), ("access-new", "ent-new")]
+        client.get_presence()  # local only; prime identity
+        url = f"https://pd.na.a.pvp.net/mmr/v1/players/{PUUID}"
+        calls = {"n": 0}
+
+        def bad_claims_once(method, url_, entry):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                self.assertEqual(entry["headers"]["Authorization"], "Bearer access-old")
+                return err(
+                    400,
+                    "BAD_CLAIMS",
+                    "Failure validating/decoding RSO Access Token",
+                )
+            self.assertEqual(entry["headers"]["Authorization"], "Bearer access-new")
+            self.assertEqual(entry["headers"]["X-Riot-Entitlements-JWT"], "ent-new")
+            return ok({})
+
+        self.override[("GET", url)] = bad_claims_once
+        mmr = client.get_mmr(current_season_id="act-id")
+        self.assertTrue(mmr.known)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(self.token_calls, 2)
+
     def test_version_error_refreshes_version_and_retries(self):
         client = self.make_client()
         self.version_calls = 0

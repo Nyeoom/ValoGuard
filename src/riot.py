@@ -1035,6 +1035,20 @@ class RiotClient:
                 self._refresh_glz_auth()
                 continue
 
+            # The MMR endpoint can reject a cached RSO access token with a
+            # 400 BAD_CLAIMS response instead of the usual 401/403. Refresh
+            # once from the local Riot Client, then retry with its current
+            # session credentials.
+            if (
+                response.status == 400
+                and (code or "").upper() == "BAD_CLAIMS"
+                and "RSO Access Token" in (message or "")
+                and not refreshed_auth
+            ):
+                refreshed_auth = True
+                self._refresh_glz_auth()
+                continue
+
             # A VALORANT patch can invalidate the cached client version while
             # ValoGuard keeps running. Re-resolve it once and retry.
             version_related = "VERSION" in (code or "").upper() or "version" in (
