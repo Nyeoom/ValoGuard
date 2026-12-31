@@ -34,6 +34,7 @@ class SettingsValidationTests(unittest.TestCase):
             {
                 "auto_requeue": False,
                 "auto_lock_agent": True,
+                "lock_random_agent": True,
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
@@ -60,10 +61,23 @@ class SettingsValidationTests(unittest.TestCase):
         self.assertIn("nope", str(ctx.exception))
 
     def test_validate_rejects_non_boolean_values(self):
-        for key in ("auto_lock_agent", "auto_requeue", "auto_surrender"):
+        for key in (
+            "auto_lock_agent",
+            "lock_random_agent",
+            "auto_requeue",
+            "auto_surrender",
+            "stop_at_rank",
+        ):
             for value in (1, 0, "true", None, [], {}):
                 with self.assertRaises(SettingsError):
                     validate_updates({key: value})
+
+    def test_lock_random_agent_default_is_on(self):
+        self.assertTrue(DEFAULT_SETTINGS["lock_random_agent"])
+        self.assertEqual(
+            validate_updates({"lock_random_agent": False}),
+            {"lock_random_agent": False},
+        )
 
     def test_auto_surrender_is_opt_in(self):
         self.assertFalse(DEFAULT_SETTINGS["auto_surrender"])
@@ -152,6 +166,7 @@ class SettingsStoreTests(unittest.TestCase):
             {
                 "auto_requeue": True,
                 "auto_lock_agent": True,
+                "lock_random_agent": True,
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
@@ -167,6 +182,7 @@ class SettingsStoreTests(unittest.TestCase):
             {
                 "auto_requeue": True,
                 "auto_lock_agent": True,
+                "lock_random_agent": True,
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
@@ -188,6 +204,7 @@ class SettingsStoreTests(unittest.TestCase):
             {
                 "auto_requeue": True,
                 "auto_lock_agent": False,
+                "lock_random_agent": True,
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
@@ -212,6 +229,7 @@ class SettingsStoreTests(unittest.TestCase):
             {
                 "auto_requeue": True,
                 "auto_lock_agent": True,
+                "lock_random_agent": True,
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
@@ -253,6 +271,7 @@ class SettingsStoreTests(unittest.TestCase):
             {
                 "auto_requeue": False,
                 "auto_lock_agent": False,
+                "lock_random_agent": True,
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
@@ -271,6 +290,7 @@ class SettingsStoreTests(unittest.TestCase):
             {
                 "auto_requeue": True,
                 "auto_lock_agent": True,
+                "lock_random_agent": True,
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
@@ -291,6 +311,7 @@ class SettingsStoreTests(unittest.TestCase):
             {
                 "auto_requeue": True,
                 "auto_lock_agent": True,
+                "lock_random_agent": True,
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
@@ -381,6 +402,7 @@ class SettingsStoreTests(unittest.TestCase):
                 {
                     "auto_requeue": False,
                     "auto_lock_agent": True,
+                    "lock_random_agent": True,
                     "auto_surrender": False,
                     "preferred_agent_id": None,
                 }
@@ -410,6 +432,7 @@ class SettingsStoreTests(unittest.TestCase):
                 {
                     "auto_requeue": True,
                     "auto_lock_agent": True,
+                    "lock_random_agent": True,
                     "auto_surrender": False,
                     "preferred_agent_id": None,
                     "movement_rate": 100,
@@ -439,6 +462,50 @@ class SettingsStoreTests(unittest.TestCase):
         fallback = SettingsStore(self.path)
         self.assertEqual(fallback.snapshot()["stop_at_rank_tier"], 3)
         self.assertIn("stop_at_rank_tier", fallback.load_error or "")
+
+    def test_lock_random_agent_persists_and_old_files_migrate(self):
+        jett = "add6443a-41bd-e414-f6ad-e58d267f4e95"
+        self.path.parent.mkdir(parents=True)
+        # Older file without lock_random_agent but with a saved target keeps
+        # that target active instead of suddenly switching to random.
+        self.path.write_text(
+            json.dumps(
+                {
+                    "auto_requeue": False,
+                    "auto_lock_agent": True,
+                    "auto_surrender": False,
+                    "preferred_agent_id": jett,
+                    "movement_rate": 100,
+                    "stop_at_rank": False,
+                    "stop_at_rank_tier": 3,
+                }
+            ),
+            encoding="utf-8",
+        )
+        old = SettingsStore(self.path)
+        self.assertFalse(old.snapshot()["lock_random_agent"])
+        self.assertIsNone(old.load_error)
+
+        # Older files that used the default random target stay random.
+        self.path.write_text(
+            json.dumps(
+                {
+                    "auto_requeue": False,
+                    "auto_lock_agent": True,
+                    "auto_surrender": False,
+                    "preferred_agent_id": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        random_old = SettingsStore(self.path)
+        self.assertTrue(random_old.snapshot()["lock_random_agent"])
+
+        saved = random_old.update({"lock_random_agent": False})
+        self.assertFalse(saved["lock_random_agent"])
+        reloaded = SettingsStore(self.path)
+        self.assertFalse(reloaded.snapshot()["lock_random_agent"])
+        self.assertIsNone(reloaded.load_error)
 
     def test_preferred_agent_id_persists_and_clears(self):
         jett = "add6443a-41bd-e414-f6ad-e58d267f4e95"

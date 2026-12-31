@@ -447,6 +447,7 @@ class BotHarness(unittest.TestCase):
         owned_agents=None,
         auto_requeue=False,
         auto_lock_agent=True,
+        lock_random_agent=True,
         auto_surrender=False,
         preferred_agent_id=None,
         stop_at_rank=False,
@@ -467,8 +468,12 @@ class BotHarness(unittest.TestCase):
                 updates["auto_lock_agent"] = False
             if auto_surrender:
                 updates["auto_surrender"] = True
+            if not lock_random_agent:
+                updates["lock_random_agent"] = False
             if preferred_agent_id is not None:
                 updates["preferred_agent_id"] = preferred_agent_id
+                # Mirrors the UI: picking a specific target turns random off.
+                updates["lock_random_agent"] = False
             if stop_at_rank:
                 updates["stop_at_rank"] = True
             if stop_at_rank_tier is not None:

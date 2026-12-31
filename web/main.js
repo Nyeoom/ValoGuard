@@ -5,6 +5,7 @@ const MOVEMENT_RATE_SAVE_DELAY_MS = 180;
 const DEFAULT_SETTINGS = {
   auto_requeue: false,
   auto_lock_agent: true,
+  lock_random_agent: true,
   auto_surrender: false,
   preferred_agent_id: null,
   movement_rate: 100,
@@ -14,18 +15,21 @@ const DEFAULT_SETTINGS = {
 const BOOL_SETTING_KEYS = [
   "auto_requeue",
   "auto_lock_agent",
+  "lock_random_agent",
   "auto_surrender",
   "stop_at_rank",
 ];
 const TOGGLE_IDS = {
   auto_requeue: "toggle-requeue",
   auto_lock_agent: "toggle-agent",
+  lock_random_agent: "toggle-random",
   auto_surrender: "toggle-surrender",
   stop_at_rank: "toggle-rank",
 };
 const STATE_IDS = {
   auto_requeue: "state-requeue",
   auto_lock_agent: "state-agent",
+  lock_random_agent: "state-random",
   auto_surrender: "state-surrender",
   stop_at_rank: "state-rank",
 };
@@ -121,11 +125,12 @@ function settingsSummary() {
     return `AUTO-REQUEUE ${requeue}${rankStop} · AGENT LOCK OFF · ${suffix}`;
   }
   const agentName = getSelectedAgentName();
-  const target = agentName
-    ? agentName.toUpperCase()
-    : settings.preferred_agent_id
-      ? "CUSTOM"
-      : "RANDOM";
+  const randomAgent = settings.lock_random_agent || !settings.preferred_agent_id;
+  const target = randomAgent
+    ? "RANDOM"
+    : agentName
+      ? agentName.toUpperCase()
+      : "CUSTOM";
   return `AUTO-REQUEUE ${requeue}${rankStop} · AGENT LOCK: ${target} · ${suffix}`;
 }
 
@@ -385,23 +390,41 @@ function renderSettings() {
 
   const select = document.getElementById("select-agent");
   if (select) {
-    const desired = settings.preferred_agent_id || "";
+    const desired = settings.lock_random_agent
+      ? ""
+      : settings.preferred_agent_id || "";
     if (desired && !Array.from(select.options).some((o) => o.value === desired)) {
       populateAgentSelect();
     } else {
       select.value = desired;
     }
-    select.disabled = savingSettings || !settings.auto_lock_agent;
+    select.disabled =
+      savingSettings || !settings.auto_lock_agent || settings.lock_random_agent;
   }
 
   const desc = document.getElementById("agent-lock-desc");
   if (desc) {
     const agentName = getSelectedAgentName();
-    if (agentName) {
+    if (!settings.auto_lock_agent) {
+      desc.textContent = "Auto-lock is off - pick your agent manually.";
+    } else if (settings.lock_random_agent) {
+      desc.textContent = settings.preferred_agent_id
+        ? "Lock a random owned agent each match (the saved target is ignored)."
+        : "Lock a random owned agent during agent select.";
+    } else if (agentName) {
       desc.textContent = `Lock ${agentName} first, or a random owned agent if unavailable.`;
     } else {
       desc.textContent = "Lock a random owned agent during agent select.";
     }
+  }
+  const randomDesc = document.getElementById("random-agent-desc");
+  if (randomDesc) {
+    randomDesc.textContent = "Always lock a random owned agent, ignoring the target below.";
+    randomDesc.style.opacity = settings.auto_lock_agent ? "" : "0.45";
+  }
+  const randomToggle = document.getElementById("toggle-random");
+  if (randomToggle) {
+    randomToggle.disabled = savingSettings || !settings.auto_lock_agent;
   }
 
   const stopTier = clampStopRank(settings.stop_at_rank_tier);

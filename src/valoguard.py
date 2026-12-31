@@ -717,6 +717,7 @@ class ValoGuardBot:
         self._requeue_attempts = 0
         self._next_requeue_at = 0.0
         self._requeue_notice = None
+        self._activation_auto_queue = True
         self._auto_queueing_until = 0.0
         self._last_queue_id = None
         self._rank_checked_for_match = False
@@ -859,6 +860,7 @@ class ValoGuardBot:
             self._on_menu_presence(now, presence, settings)
 
         self._reconsider_rank_stop(now, settings)
+        self._maybe_start_activation_queue(now, settings, presence)
 
         if (
             self._pending_requeue
@@ -927,11 +929,13 @@ class ValoGuardBot:
             self._effective_state = "PREGAME"
             if not settings["auto_lock_agent"]:
                 lock_text = "auto-lock off"
+            elif self._lock_random_agent(settings):
+                lock_text = "auto-lock: random"
             elif settings.get("preferred_agent_id"):
                 target_name = self._client.agent_name(settings["preferred_agent_id"])
                 lock_text = f"auto-lock: {target_name}"
             else:
-                lock_text = "auto-lock on"
+                lock_text = "auto-lock: random"
             self._log_status(f"Agent select detected ({lock_text})")
         else:
             self._last_queue_id = presence.queue_id or self._last_queue_id
@@ -996,7 +1000,21 @@ class ValoGuardBot:
             self._emit_activity("AGENT SELECT", f"LOCKED {name.upper()}")
             return
 
-        self._attempt_pregame_lock(info, preferred_agent_id=settings.get("preferred_agent_id"))
+        self._attempt_pregame_lock(
+            info,
+            preferred_agent_id=(
+                None
+                if self._lock_random_agent(settings)
+                else settings.get("preferred_agent_id")
+            ),
+        )
+
+    @staticmethod
+    def _lock_random_agent(settings):
+        """Return True when agent lock should ignore any saved target."""
+        if not settings.get("preferred_agent_id"):
+            return True
+        return bool(settings.get("lock_random_agent", True))
 
     def _attempt_pregame_lock(self, info, preferred_agent_id=None):
         try:
@@ -1303,6 +1321,38 @@ class ValoGuardBot:
             raw = STOP_AT_RANK_TIER_DEFAULT
         target = min(STOP_AT_RANK_TIER_MAX, max(STOP_AT_RANK_TIER_MIN, raw))
         return enabled, target
+
+    def _maybe_start_activation_queue(self, now, settings, presence=None):
+        """Start queueing from the lobby when ACTIVATE is clicked.
+
+        Auto-requeue normally waits for a match to end. When the setting is
+        already on at activation, joining immediately from the lobby should
+        also work (respecting the same rank stop, party and retry rules).
+        """
+        if not self._activation_auto_queue:
+            return
+        if not settings["auto_requeue"]:
+            self._activation_auto_queue = False
+            return
+        state = self._effective_state
+        if state in ("PREGAME", "INGAME", "QUEUEING"):
+            self._activation_auto_queue = False
+            return
+        if state not in ("MENUS", "POSTGAME"):
+            # Keep the request while offline/starting so opening VALORANT
+            # after clicking ACTIVATE still starts the queue.
+            return
+        self._activation_auto_queue = False
+        if self._pending_requeue:
+            return
+        queue_id = getattr(presence, "queue_id", None)
+        if queue_id:
+            self._last_queue_id = queue_id
+        self._pending_requeue = True
+        self._requeue_attempts = 0
+        self._next_requeue_at = now
+        self._requeue_notice = None
+        self._log_status("Auto-requeue enabled on activation - starting queue")
 
     def _stop_requeue_for_rank(self, rank_name, target_tier, settings, now):
         target_name = competitive_tier_name(target_tier)

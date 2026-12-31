@@ -17,7 +17,13 @@ _UUID_RE = re.compile(
 )
 
 _BOOL_KEYS = frozenset(
-    {"auto_requeue", "auto_lock_agent", "auto_surrender", "stop_at_rank"}
+    {
+        "auto_requeue",
+        "auto_lock_agent",
+        "lock_random_agent",
+        "auto_surrender",
+        "stop_at_rank",
+    }
 )
 
 # Movement rate is a percentage of the base anti-AFK pace: 100% pauses 6-10s
@@ -34,8 +40,11 @@ STOP_AT_RANK_TIER_MAX = 27
 STOP_AT_RANK_TIER_DEFAULT = 3
 
 # Auto-requeue is opt-in because unwanted re-queues lead to agent-select dodges.
+# When enabled, activating the bot also starts queueing from the lobby.
 # Auto-locking is on by default so a manually started queue does not dodge either.
-# preferred_agent_id=None locks a random owned agent; a UUID targets that agent.
+# lock_random_agent forces a random owned agent; when off, preferred_agent_id
+# targets a specific agent (with a random fallback if unavailable). A missing
+# preferred_agent_id also falls back to random.
 # Auto-surrender is opt-in: it sends /ff at the start of round 5, votes yes
 # (F5) on surrender votes, and retries at the start of the second half if the
 # round-5 vote did not pass.
@@ -45,6 +54,7 @@ STOP_AT_RANK_TIER_DEFAULT = 3
 DEFAULT_SETTINGS = {
     "auto_requeue": False,
     "auto_lock_agent": True,
+    "lock_random_agent": True,
     "auto_surrender": False,
     "preferred_agent_id": None,
     "movement_rate": MOVEMENT_RATE_DEFAULT,
@@ -155,9 +165,23 @@ class SettingsStore:
                     if not isinstance(parsed, dict):
                         self.load_error = "Settings file must contain a JSON object."
                     else:
+                        legacy_preferred = parsed.get("preferred_agent_id")
+                        had_specific_agent = (
+                            isinstance(legacy_preferred, str)
+                            and bool(legacy_preferred.strip())
+                        )
                         for key, default in DEFAULT_SETTINGS.items():
                             if key not in parsed:
-                                loaded[key] = default
+                                # Files from before lock_random_agent existed
+                                # keep a saved target active; otherwise default
+                                # to random locking.
+                                if (
+                                    key == "lock_random_agent"
+                                    and had_specific_agent
+                                ):
+                                    loaded[key] = False
+                                else:
+                                    loaded[key] = default
                                 continue
                             try:
                                 loaded[key] = _validate_value(key, parsed[key])

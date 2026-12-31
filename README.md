@@ -33,9 +33,9 @@ Never get AFK penalties again by using ValoGuard, the best anti-AFK optimized fo
 - [x] Real-time session timer and action counter
 - [x] Continuous anti-AFK movement, even while VALORANT is in the background or minimized — 32 varied actions mixing directions, strafes, diagonals, jumps, shooting, reloads and crouch-walks
 - [x] Adjustable movement rate slider (50%–200%) in a scrollable settings menu, applied live while the bot runs
-- [x] Auto-requeue toggle (continue queuing after current match ends)
+- [x] Auto-requeue toggle (continue queuing after current match ends; clicking **ACTIVATE** with it on also starts queueing from the lobby)
 - [x] Stop-at-rank threshold — optionally stop auto-requeueing once your competitive rank reaches a chosen tier (Iron 1 through Radiant)
-- [x] Agent auto-lock (choose a specific agent to lock, or random owned agent, with automatic fallback if taken/unowned)
+- [x] Agent auto-lock with an explicit **Lock Random Agent** option (or choose a specific target agent, with automatic fallback if taken/unowned)
 - [x] Optional round-5 surrender (sends `/ff` at round 5, votes yes with F5, retries at the second half if the vote fails)
 - [x] Single-instance guard (prevents two copies of ValoGuard from running at once)
 - [x] Tested in all game modes
@@ -50,11 +50,12 @@ The settings menu (gear icon) lets you configure:
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| **Auto-requeue** | `false` | Choose whether the bot continues queuing after the current match ends. Enabled only when the bot was INGAME at match end. |
-| **Stop at Rank** | `false` / `Iron 1` | Opt-in auto-requeue stop. Before each auto-requeue, ValoGuard reads your current Act's competitive rank and stops queueing once that rank is at or below the selected tier (Iron 1 through Radiant). Unranked accounts keep queueing; rank lookup failures pause the requeue and retry instead of queueing blindly. |
+| **Auto-requeue** | `false` | Choose whether the bot continues queuing after the current match ends. If it is already on when you click **ACTIVATE**, the bot also starts the queue from the lobby immediately (even without a prior match). |
+| **Stop at Rank** | `false` / `Iron 1` | Opt-in auto-requeue stop. Before each auto-requeue or activation queue, ValoGuard reads your current Act's competitive rank and stops queueing once that rank is at or below the selected tier (Iron 1 through Radiant). Unranked accounts keep queueing; rank lookup failures pause the requeue and retry instead of queueing blindly. |
 | **Movement Rate** | `100` | Slider from `50` to `200` (%). Controls how often anti-AFK bursts run: `100%` pauses 6–10 seconds between bursts, `200%` halves the pause (3–5s), and `50%` doubles it (12–20s). Applies live to the running bot. |
-| **Agent Lock** | `true` | Automatically lock an agent during agent select so the match doesn't dodge. |
-| **Target Agent** | `null` (Random) | Pick a specific agent to lock first, or leave on **Random (Any Owned)**. If your chosen agent is already taken or not owned, ValoGuard automatically falls back to a random available owned agent. |
+| **Agent Lock** | `true` | Master switch for automatic agent locking during agent select so the match doesn't dodge. |
+| **Lock Random Agent** | `true` | Always lock a random available owned agent, ignoring any saved target below. Turn it off to use a specific **Target Agent**; turning it back on keeps the saved target but overrides it with random. |
+| **Target Agent** | `null` (Random) | Pick a specific agent to lock first when **Lock Random Agent** is off, or leave on **Random (Any Owned)**. If your chosen agent is already taken or not owned, ValoGuard automatically falls back to a random available owned agent. |
 | **Round‑5 Surrender** | `false` | Opt-in. Send `/ff` to team chat at the start of round 5, automatically press **F5** (yes) whenever a surrender vote opens, and retry `/ff` at the start of the second half if the round-5 vote did not pass. |
 
 Each toggle shows an explicit **ON/OFF** label next to its switch, and the movement slider shows the current percentage and resulting pause range. The settings menu scrolls with the mouse wheel, touch or keyboard, while the **BACK** button and save status stay fixed and reachable at the bottom. Settings are saved atomically at `%APPDATA%\ValoGuard\settings.json` (fallback `~/.config/valoguard/settings.json` on Linux/macOS). The file contains:
@@ -63,6 +64,7 @@ Each toggle shows an explicit **ON/OFF** label next to its switch, and the movem
 {
   "auto_requeue": false,
   "auto_lock_agent": true,
+  "lock_random_agent": true,
   "auto_surrender": false,
   "preferred_agent_id": null,
   "movement_rate": 100,
@@ -71,17 +73,18 @@ Each toggle shows an explicit **ON/OFF** label next to its switch, and the movem
 }
 ```
 
-`stop_at_rank_tier` uses Riot's competitive tier numbers: `3` = Iron 1, `4` = Iron 2, … `12` = Gold 1, … `26` = Immortal 3, `27` = Radiant. Existing settings files that predate newer options load missing keys with their defaults (`auto_surrender: false`, `movement_rate: 100`, `stop_at_rank: false`, `stop_at_rank_tier: 3`).
+`stop_at_rank_tier` uses Riot's competitive tier numbers: `3` = Iron 1, `4` = Iron 2, … `12` = Gold 1, … `26` = Immortal 3, `27` = Radiant. Existing settings files that predate newer options load missing keys with their defaults (`auto_surrender: false`, `movement_rate: 100`, `stop_at_rank: false`, `stop_at_rank_tier: 3`, `lock_random_agent: true`). For older files that saved a specific `preferred_agent_id` before `lock_random_agent` existed, migration sets `lock_random_agent: false` so the chosen agent stays active.
 
 ## How each feature works
 
 ### Auto-requeue
 
 - **Enabled**: After a match ends while the bot was INGAME (core-game 404 or presence leaving INGAME), the bot will automatically queue again.
+- **Activation queue**: If **Auto-requeue** is already on when you click **ACTIVATE**, the bot starts the queue from the lobby even if no match just ended (using the same party/leader checks, retry rules and **Stop at Rank** gate). If VALORANT or Riot Client is not open yet at activation, it queues once the game reaches the lobby. If it was off at activation, turning it on later does not retroactively start a queue.
 - **Disabled**: The bot stays in the lobby. Enabling the toggle mid-postgame does not retroactively arm a requeue for the next match end.
 - **State assumptions**:
-  - Only fires after a real match end (core-game 404 or INGAME presence leaves)
-  - Never from idle lobby at startup
+  - Joins on activation while in the lobby when the setting is already on
+  - Otherwise only fires after a real match end (core-game 404 or INGAME presence leaves)
   - Never after an agent-select dodge
   - Disabling cancels any pending requeue
 - **Robustness**:
@@ -104,7 +107,8 @@ Each toggle shows an explicit **ON/OFF** label next to its switch, and the movem
 
 - **Disabled**: No locking occurs.
 - **Enabled**: During agent select it picks an owned agent that no teammate has selected or locked, then calls `select/{agentId}` → `lock/{agentId}`.
-  - The chosen **Target Agent** is tried first. If it is not owned or already taken, the bot logs that and falls back to a random available owned agent.
+  - With **Lock Random Agent** on (default), it ignores any saved target and locks a random available owned agent each match.
+  - With **Lock Random Agent** off, the chosen **Target Agent** is tried first. If it is not owned or already taken, the bot logs that and falls back to a random available owned agent. Changes apply live on the next agent select.
   - If all owned agents are taken by teammates, it keeps waiting instead of failing; a teammate can switch picks before locking starts.
   - Transient errors (including 400/409 races while teammates pick) are retried up to 20 attempts. Permanent errors (for example a 403) show `LOCK FAILED - PICK MANUALLY`.
 - **Safety**: The lock is only applied during the agent select phase.
@@ -169,12 +173,12 @@ python -m unittest discover -s tests
 The test suite covers:
 
 - Bot state machine (start/stop, lifecycle)
-- Auto-requeue behavior (enabled/disabled, retries, empty/partial mutation responses, edge cases)
+- Auto-requeue behavior (enabled/disabled, activation queue from an idle lobby, offline-until-lobby activation, retries, empty/partial mutation responses, edge cases)
 - Stop-at-rank behavior (tier mapping and boundaries, at/below vs above target, unranked, unknown/failed lookups with retry, caching per match cycle, live target/disable changes, new-match reset, manual queue)
 - Competitive season and MMR parsing (active Act selection by time window, seasonal entry, latest-update fallback, unranked and invalid payloads)
-- Agent lock logic (preferred agent fallback, random selection, waiting, edge cases)
+- Agent lock logic (lock-random-agent override and toggle, preferred agent fallback, random selection, waiting, edge cases)
 - Movement gating and background input delivery (burst focus hold/restore, varied camera turns and movement actions, jumps/shooting, shuffled 32-action deck anti-repeat, adjustable movement rate and live rate changes, core-game liveness and API retry, anti-AFK)
-- Settings validation and persistence (including the movement-rate and stop-at-rank bounds, defaults for older settings files, and API bridge save rollback)
+- Settings validation and persistence (including the movement-rate and stop-at-rank bounds, lock-random-agent migration for older settings files, and API bridge save rollback)
 - Round-5 surrender (delayed `/ff`, automatic F5 on surrender votes, second-half retry, log tailing/rotation)
 - API bridge (settings, bot control, window events, single-instance guard)
 - Unit tests for all components

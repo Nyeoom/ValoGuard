@@ -451,6 +451,7 @@ class OfflineTests(BotHarness):
             ),
             1,
         )
+        self.assertEqual(res.client.calls_named("join_queue"), [])
 
         res.bot._poll_state(self.clock.now)
         self.assertEqual(
@@ -462,16 +463,19 @@ class OfflineTests(BotHarness):
             1,
         )
 
+        # Activating while VALORANT is closed still starts the queue once the
+        # game reaches the lobby (auto-requeue was already on).
         res.client.presence = menus_presence()
         res.bot._poll_state(self.clock.now)
         self.assertEqual(res.bot._effective_state, "MENUS")
         self.assertEqual(
-            res.window.last_activity(), ("LOBBY", "WAITING FOR MATCH")
+            res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY")
         )
         self.assertFalse(res.bot._pending_requeue)
         self.assertFalse(res.bot._match_end_processed)
-        self.assertEqual(res.client.calls_named("get_party"), [])
-        self.assertEqual(res.client.calls_named("join_queue"), [])
+        self.assertEqual(
+            res.client.calls_named("join_queue"), [("join_queue", PARTY_ID)]
+        )
         self.assertEqual(
             self.log_lines_matching("Match ended", res.log_dir), []
         )
@@ -530,8 +534,48 @@ class AutoRequeueTests(BotHarness):
         self.poll()
         self.assertEqual(self.bot._effective_state, "INGAME")
 
-    def test_idle_lobby_never_requeues(self):
+    def test_activation_with_requeue_starts_queue_in_idle_lobby(self):
         res = self.spawn(auto_requeue=True)
+        res.bot._poll_state(self.clock.now)
+        self.assertEqual(res.bot._effective_state, "MENUS")
+        self.assertEqual(res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
+        self.assertFalse(res.bot._pending_requeue)
+        self.assertEqual(
+            res.client.calls_named("get_party"), [("get_party",)]
+        )
+        self.assertEqual(
+            res.client.calls_named("join_queue"), [("join_queue", PARTY_ID)]
+        )
+        self.assertEqual(res.client.calls_named("set_party_queue"), [])
+        self.assertEqual(self.log_lines_matching("Match ended", res.log_dir), [])
+        self.assertIn(
+            "Auto-requeue enabled on activation - starting queue",
+            self.log_text(res.log_dir),
+        )
+        self.assertRegex(
+            self.log_text(res.log_dir), r"action: AUTO-REQUEUE -> swiftplay"
+        )
+
+        # Following polls honor the queueing grace period and do not rejoin.
+        self.clock.advance(1.0)
+        res.bot._poll_state(self.clock.now)
+        self.assertEqual(res.bot._effective_state, "QUEUEING")
+        self.assertEqual(res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
+        self.assertEqual(len(res.client.calls_named("join_queue")), 1)
+
+        # Once the grace period expires without queue presence, the bot does
+        # not keep joining forever; it only joins again after a match.
+        self.clock.advance(valoguard.AUTO_QUEUEING_GRACE_SECONDS)
+        res.bot._poll_state(self.clock.now)
+        self.assertEqual(res.bot._effective_state, "MENUS")
+        self.assertEqual(
+            res.window.last_activity(), ("LOBBY", "WAITING FOR MATCH")
+        )
+        self.assertEqual(len(res.client.calls_named("join_queue")), 1)
+        self.assertEqual(len(res.client.calls_named("get_mmr")), 0)
+
+    def test_idle_lobby_never_queues_with_requeue_off(self):
+        res = self.spawn(auto_requeue=False)
         for _ in range(5):
             self.clock.advance(1.0)
             res.bot._poll_state(self.clock.now)
@@ -543,7 +587,32 @@ class AutoRequeueTests(BotHarness):
         self.assertEqual(res.client.calls_named("get_party"), [])
         self.assertEqual(res.client.calls_named("join_queue"), [])
         self.assertEqual(res.client.calls_named("set_party_queue"), [])
-        self.assertEqual(self.log_lines_matching("Match ended", res.log_dir), [])
+
+    def test_enabling_requeue_after_activation_does_not_start_queue(self):
+        res = self.spawn(auto_requeue=False)
+        res.client.presence = menus_presence()
+        res.bot._poll_state(self.clock.now)
+        self.assertEqual(res.bot._effective_state, "MENUS")
+        self.assertEqual(res.client.calls_named("join_queue"), [])
+
+        res.store.update({"auto_requeue": True})
+        self.clock.advance(1.0)
+        res.bot._poll_state(self.clock.now)
+        self.assertEqual(res.bot._effective_state, "MENUS")
+        self.assertEqual(
+            res.window.last_activity(), ("LOBBY", "WAITING FOR MATCH")
+        )
+        self.assertEqual(res.client.calls_named("join_queue"), [])
+
+    def test_activation_queue_skips_when_already_queueing(self):
+        res = self.spawn(auto_requeue=True)
+        res.client.presence = menus_presence(party_state="MATCHMAKING")
+        res.bot._poll_state(self.clock.now)
+        self.assertEqual(res.bot._effective_state, "QUEUEING")
+        self.assertEqual(res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
+        self.assertEqual(res.client.calls_named("get_party"), [])
+        self.assertEqual(res.client.calls_named("join_queue"), [])
+        self.assertFalse(res.bot._activation_auto_queue)
 
     def test_match_end_coregame_404_arms_requeue_and_joins(self):
         res = self.spawn(auto_requeue=True)
@@ -655,11 +724,12 @@ class AutoRequeueTests(BotHarness):
         )
 
     def test_agent_select_dodge_never_requeues(self):
-        res = self.spawn(auto_requeue=True, auto_lock_agent=False)
+        res = self.spawn(auto_requeue=False, auto_lock_agent=False)
         client, bot = res.client, res.bot
         client.presence = menus_presence()
         bot._poll_state(self.clock.now)
         self.assertEqual(bot._effective_state, "MENUS")
+        res.store.update({"auto_requeue": True})
 
         client.presence = pregame_presence(queue_id="swiftplay")
         bot._poll_state(self.clock.now)
@@ -1956,6 +2026,66 @@ class RankStopTests(BotHarness):
         self.assertEqual(res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
         self.assertEqual(client.calls_named("join_queue"), [])
 
+    def test_activation_queue_respects_rank_stop(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        client, bot = res.client, res.bot
+        client.mmr = make_mmr(tier=12, ranked_rating=3)
+        bot._poll_state(self.clock.now)
+        self.assertEqual(client.calls_named("get_mmr"), [("get_mmr", None)])
+        self.assertEqual(client.calls_named("get_party"), [])
+        self.assertEqual(client.calls_named("join_queue"), [])
+        self.assertTrue(bot._stopped_at_rank)
+        self.assertFalse(bot._pending_requeue)
+        self.assertEqual(
+            res.window.last_activity(), ("LOBBY", "STOPPED AT GOLD 1")
+        )
+        log = self.log_text(res.log_dir)
+        self.assertIn(
+            "Auto-requeue enabled on activation - starting queue", log
+        )
+        self.assertIn("Auto-requeue stopped: rank Gold 1 is at or below target Platinum 1", log)
+
+    def test_activation_queue_rank_above_target_joins(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        client, bot = res.client, res.bot
+        client.mmr = make_mmr(tier=16, ranked_rating=20)
+        bot._poll_state(self.clock.now)
+        self.assertEqual(
+            client.call_names()[-4:],
+            ["get_presence", "get_mmr", "get_party", "join_queue"],
+        )
+        self.assertEqual(
+            client.calls_named("join_queue"), [("join_queue", PARTY_ID)]
+        )
+        self.assertFalse(bot._stopped_at_rank)
+        self.assertEqual(res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
+
+    def test_activation_queue_rank_failure_retries_before_joining(self):
+        res = self.spawn(
+            auto_requeue=True, stop_at_rank=True, stop_at_rank_tier=15
+        )
+        client, bot = res.client, res.bot
+        client.mmr_error = RiotUnavailable("riot offline")
+        bot._poll_state(self.clock.now)
+        self.assertTrue(bot._pending_requeue)
+        self.assertEqual(client.calls_named("join_queue"), [])
+        self.assertEqual(
+            res.window.last_activity(),
+            ("LOBBY", "RANK CHECK FAILED - RETRYING"),
+        )
+        self.clock.advance(valoguard.RANK_RETRY_SECONDS)
+        client.mmr_error = None
+        client.mmr = make_mmr(tier=16, ranked_rating=0)
+        bot._poll_state(self.clock.now)
+        self.assertEqual(
+            client.calls_named("join_queue"), [("join_queue", PARTY_ID)]
+        )
+        self.assertEqual(res.window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
+
     def test_enabling_stop_during_match_applies_at_match_end(self):
         res = self.spawn(auto_requeue=True)
         client, bot = res.client, res.bot
@@ -2024,7 +2154,7 @@ class AgentLockTests(BotHarness):
             res.window.last_activity(), ("AGENT SELECT", "LOCKED RAZE")
         )
         log = self.log_text(res.log_dir)
-        self.assertIn("Agent select detected (auto-lock on)", log)
+        self.assertIn("Agent select detected (auto-lock: random)", log)
         self.assertRegex(log, r"action: LOCK AGENT -> Raze")
 
         # Further polls during the same pick phase do not re-lock.
@@ -2037,6 +2167,75 @@ class AgentLockTests(BotHarness):
             self.activity_count(res.window, ("AGENT SELECT", "LOCKED RAZE")), 1
         )
 
+
+    def test_lock_random_agent_ignores_saved_target(self):
+        res = self.spawn(
+            owned_agents=[AGENT_CHAMBER, AGENT_RAZE, AGENT_HUSH],
+            preferred_agent_id=HUSH,
+        )
+        res.store.update({"lock_random_agent": True})
+        client, bot = res.client, res.bot
+        client.presence = pregame_presence()
+        client.pregame = pregame_info()
+        bot._poll_state(self.clock.now)
+
+        self.assertEqual(
+            client.calls_named("lock_agent"), [("lock_agent", MATCH_ID, CHAMBER)]
+        )
+        self.assertEqual(
+            res.window.last_activity(), ("AGENT SELECT", "LOCKED CHAMBER")
+        )
+        self.assertIn(
+            "Agent select detected (auto-lock: random)",
+            self.log_text(res.log_dir),
+        )
+        self.assertNotIn("Hush", self.log_text(res.log_dir))
+
+    def test_lock_random_agent_off_uses_saved_target(self):
+        res = self.spawn(
+            owned_agents=[AGENT_CHAMBER, AGENT_RAZE, AGENT_HUSH],
+            preferred_agent_id=HUSH,
+            lock_random_agent=False,
+        )
+        client, bot = res.client, res.bot
+        client.presence = pregame_presence()
+        client.pregame = pregame_info()
+        bot._poll_state(self.clock.now)
+        self.assertEqual(
+            client.calls_named("lock_agent"), [("lock_agent", MATCH_ID, HUSH)]
+        )
+        self.assertIn(
+            "Agent select detected (auto-lock: Hush)",
+            self.log_text(res.log_dir),
+        )
+
+    def test_lock_random_agent_without_saved_target_still_locks_random(self):
+        res = self.spawn(
+            owned_agents=[AGENT_CHAMBER, AGENT_RAZE],
+            lock_random_agent=False,
+        )
+        res.client.presence = pregame_presence()
+        res.client.pregame = pregame_info()
+        res.bot._poll_state(self.clock.now)
+        self.assertEqual(
+            res.client.calls_named("lock_agent"),
+            [("lock_agent", MATCH_ID, CHAMBER)],
+        )
+
+    def test_lock_random_agent_live_toggle_applies_next_poll(self):
+        res = self.spawn(
+            owned_agents=[AGENT_CHAMBER, AGENT_RAZE, AGENT_HUSH],
+            preferred_agent_id=HUSH,
+            lock_random_agent=False,
+        )
+        client, bot = res.client, res.bot
+        client.presence = pregame_presence()
+        client.pregame = pregame_info()
+        res.store.update({"lock_random_agent": True})
+        bot._poll_state(self.clock.now)
+        self.assertEqual(
+            client.calls_named("lock_agent"), [("lock_agent", MATCH_ID, CHAMBER)]
+        )
 
     def test_auto_lock_prefers_selected_specific_agent(self):
         res = self.spawn(
@@ -2700,11 +2899,14 @@ class IntegratedFlowTests(BotHarness):
             self.clock.advance(1.0)
             bot._tick(self.clock.now)
 
-        # 1. Idle lobby.
+        # 1. Idle lobby: activating with auto-requeue on starts the queue.
         client.presence = menus_presence(queue_id="swiftplay")
         step()
         self.assertEqual(bot._effective_state, "MENUS")
-        self.assertEqual(window.last_activity(), ("LOBBY", "WAITING FOR MATCH"))
+        self.assertEqual(window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
+        self.assertEqual(
+            client.calls_named("join_queue"), [("join_queue", PARTY_ID)]
+        )
         self.assertEqual(keyboard.events, [])
 
         # 2. Agent select starts; Chamber is taken, so Raze is locked.
@@ -2757,7 +2959,8 @@ class IntegratedFlowTests(BotHarness):
         )
         self.assertEqual(keyboard.down, [])
         self.assertEqual(
-            client.calls_named("join_queue"), [("join_queue", PARTY_ID)]
+            client.calls_named("join_queue"),
+            [("join_queue", PARTY_ID), ("join_queue", PARTY_ID)],
         )
         self.assertEqual(window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
 
@@ -2811,7 +3014,7 @@ class IntegratedFlowTests(BotHarness):
         self.assertEqual(
             keyboard.released, ["w", "w"]
         )
-        self.assertEqual(len(client.calls_named("join_queue")), 2)
+        self.assertEqual(len(client.calls_named("join_queue")), 3)
         self.assertEqual(window.last_activity(), ("IN QUEUE", "SWIFTPLAY"))
         self.assertNotIn("stopBot()", window.scripts)
 

@@ -893,6 +893,46 @@
               class="mt-2.5 pt-2 flex items-center justify-between gap-3"
               style="border-top: 1px solid rgba(255, 255, 255, 0.06)"
             >
+              <div class="min-w-0">
+                <label
+                  for="toggle-random"
+                  class="text-white/55 text-[9px] font-bold tracking-[0.28em] uppercase"
+                >
+                  Lock Random Agent
+                </label>
+                <p
+                  id="random-agent-desc"
+                  class="text-white/40 text-[9px] tracking-[0.04em] leading-snug mt-0.5"
+                >
+                  Always lock a random owned agent, ignoring the target below.
+                </p>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <span
+                  id="state-random"
+                  class="vg-state"
+                  data-on="true"
+                  aria-hidden="true"
+                  >ON</span
+                >
+                <button
+                  type="button"
+                  id="toggle-random"
+                  class="vg-switch"
+                  role="switch"
+                  aria-checked="true"
+                  aria-label="Always lock a random owned agent during agent select"
+                  onclick="toggleSetting('lock_random_agent')"
+                >
+                  <span class="vg-switch-knob"></span>
+                </button>
+              </div>
+            </div>
+
+            <div
+              class="mt-2.5 pt-2 flex items-center justify-between gap-3"
+              style="border-top: 1px solid rgba(255, 255, 255, 0.06)"
+            >
               <label
                 for="select-agent"
                 class="text-white/55 text-[9px] font-bold tracking-[0.28em] uppercase"

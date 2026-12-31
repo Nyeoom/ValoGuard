@@ -111,6 +111,7 @@ class MainApiTests(unittest.TestCase):
             {
                 "auto_requeue": True,
                 "auto_lock_agent": False,
+                "lock_random_agent": True,
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
@@ -124,6 +125,7 @@ class MainApiTests(unittest.TestCase):
             {
                 "auto_requeue": True,
                 "auto_lock_agent": False,
+                "lock_random_agent": True,
                 "auto_surrender": False,
                 "preferred_agent_id": None,
                 "movement_rate": 100,
@@ -226,6 +228,22 @@ class MainApiTests(unittest.TestCase):
         bad = api.save_settings({"preferred_agent_id": "invalid"})
         self.assertFalse(bad["ok"])
         self.assertIn("preferred_agent_id", bad["error"])
+
+    def test_save_settings_lock_random_agent(self):
+        path = self.tmp_path / "random.json"
+        api = main.Api(store=SettingsStore(path))
+        res = api.save_settings(
+            {
+                "preferred_agent_id": "add6443a-41bd-e414-f6ad-e58d267f4e95",
+                "lock_random_agent": True,
+            }
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["settings"]["lock_random_agent"])
+        self.assertTrue(SettingsStore(path).snapshot()["lock_random_agent"])
+        bad = api.save_settings({"lock_random_agent": "yes"})
+        self.assertFalse(bad["ok"])
+        self.assertIn("lock_random_agent", bad["error"])
 
     # ── start_bot / stop_bot ────────────────────────────────────────────────
     def test_start_bot_returns_true_and_forwards(self):
